@@ -1,0 +1,6 @@
+{
+  "name": "Rooh e Rawah",
+  "description": "Offline-first shop khata for customer credit, supplier accounts, and expenses with automatic cloud sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
