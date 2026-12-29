@@ -5,6 +5,15 @@ export const PIN_SALT_BYTES = 16;
 export const PIN_HASH_BITS = 256;
 export const PIN_MAX_FREE_ATTEMPTS = 4; // 5th wrong attempt triggers 30s lockout
 
+export const AUTHORIZED_OWNER_EMAIL = 'rawahroohe43@gmail.com';
+export const UNAUTHORIZED_OWNER_MESSAGE =
+  'Access restricted. This application is authorised for its registered shop owner only.';
+
+export function isAuthorizedOwnerEmail(email: string | null | undefined): boolean {
+  if (typeof email !== 'string') return false;
+  return email.trim().toLowerCase() === AUTHORIZED_OWNER_EMAIL;
+}
+
 export interface AuthorizedOfflineProfile {
   uid: string;
   email: string;
@@ -40,7 +49,9 @@ function getWebCrypto(): Crypto {
   if (typeof globalThis !== 'undefined' && globalThis.crypto && globalThis.crypto.subtle) {
     return globalThis.crypto;
   }
-  throw new Error('Secure Web Crypto API is not available in this environment.');
+  throw new Error(
+    'Secure encryption (Web Crypto) is not available here. Open this app over HTTPS in a modern browser (like Chrome or Safari) to set your offline PIN.'
+  );
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -242,8 +253,8 @@ export async function verifyPinWithLockout(
 
 /**
  * Pure eligibility rule for offline access:
- * ONLY a previously verified Google account that has NOT explicitly logged out
- * on this device may reopen its own local khata offline.
+ * ONLY the authorized, previously verified shop owner Google account that has NOT
+ * explicitly logged out on this device may reopen its own local khata offline.
  */
 export function canUseOfflineSession(
   profile: AuthorizedOfflineProfile | null | undefined
@@ -251,7 +262,24 @@ export function canUseOfflineSession(
   if (!profile) return false;
   if (!profile.uid || !profile.email) return false;
   if (profile.emailVerified !== true) return false;
+  if (!isAuthorizedOwnerEmail(profile.email)) return false;
   if (profile.loggedOutAt !== null) return false;
+  return true;
+}
+
+/**
+ * Allows the authorized, previously verified shop owner Google account to reopen its
+ * saved local khata offline even after signing out ONLY when a salted 4-digit PIN
+ * verifier is enabled on this device.
+ */
+export function canUnlockOfflineWithPin(
+  profile: AuthorizedOfflineProfile | null | undefined
+): profile is AuthorizedOfflineProfile {
+  if (!profile) return false;
+  if (!profile.uid || !profile.email) return false;
+  if (profile.emailVerified !== true) return false;
+  if (!isAuthorizedOwnerEmail(profile.email)) return false;
+  if (!profile.pinEnabled || !profile.pinSaltBase64 || !profile.pinHashBase64) return false;
   return true;
 }
 
@@ -348,9 +376,9 @@ export async function loadOfflineProfile(uid: string): Promise<AuthorizedOffline
   return val;
 }
 
-export async function saveOfflineProfile(profile: AuthorizedOfflineProfile): Promise<void> {
-  if (!profile.uid) return;
-  await idbSetAuthMeta(`${PROFILE_PREFIX}${profile.uid}`, profile);
+export async function saveOfflineProfile(profile: AuthorizedOfflineProfile): Promise<boolean> {
+  if (!profile.uid) return false;
+  return idbSetAuthMeta(`${PROFILE_PREFIX}${profile.uid}`, profile);
 }
 
 export async function getLastActiveOfflineUid(): Promise<string | null> {
@@ -358,9 +386,9 @@ export async function getLastActiveOfflineUid(): Promise<string | null> {
   return typeof val === 'string' && val.length > 0 ? val : null;
 }
 
-export async function setLastActiveOfflineUid(uid: string): Promise<void> {
-  if (!uid) return;
-  await idbSetAuthMeta(LAST_ACTIVE_UID_KEY, uid);
+export async function setLastActiveOfflineUid(uid: string): Promise<boolean> {
+  if (!uid) return false;
+  return idbSetAuthMeta(LAST_ACTIVE_UID_KEY, uid);
 }
 
 export async function clearLastActiveOfflineUid(): Promise<void> {

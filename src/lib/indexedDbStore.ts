@@ -1,12 +1,13 @@
 import type { LocalKhataSnapshot } from './localStore';
 import { createEmptySnapshot, loadLocalSnapshot } from './localStore';
-import type { SyncConflict } from '../types/khata';
+import type { SyncConflict, PendingSyncItem } from '../types/khata';
 
 const DB_NAME = 'rooh_e_rawah_khata_db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const SNAPSHOTS_STORE = 'snapshots';
 const CONFLICTS_STORE = 'conflicts';
 const AUTH_META_STORE = 'auth_meta';
+const PENDING_SYNC_STORE = 'pending_sync';
 
 export interface StorageHealth {
   supported: boolean;
@@ -20,6 +21,14 @@ function openKhataDb(): Promise<IDBDatabase | null> {
     return Promise.resolve(null);
   }
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (db: IDBDatabase | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(db);
+    };
+    const timer = window.setTimeout(() => finish(null), 5000);
     try {
       const request = window.indexedDB.open(DB_NAME, DB_VERSION);
       request.onupgradeneeded = () => {
@@ -33,12 +42,34 @@ function openKhataDb(): Promise<IDBDatabase | null> {
         if (!db.objectStoreNames.contains(AUTH_META_STORE)) {
           db.createObjectStore(AUTH_META_STORE);
         }
+        if (!db.objectStoreNames.contains(PENDING_SYNC_STORE)) {
+          db.createObjectStore(PENDING_SYNC_STORE, { keyPath: 'id' });
+        }
       };
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => resolve(null);
-      request.onblocked = () => resolve(null);
+      request.onsuccess = () => {
+        const db = request.result;
+        // Close gracefully if another tab upgrades IndexedDB so we never block
+        db.onversionchange = () => {
+          try {
+            db.close();
+          } catch {
+            // ignore
+          }
+        };
+        if (settled) {
+          try {
+            db.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        finish(db);
+      };
+      request.onerror = () => finish(null);
+      request.onblocked = () => finish(null);
     } catch {
-      resolve(null);
+      finish(null);
     }
   });
 }
@@ -121,6 +152,10 @@ export async function idbSaveSnapshot(key: string, snapshot: LocalKhataSnapshot)
         resolve(true);
       };
       tx.onerror = () => {
+        db.close();
+        resolve(false);
+      };
+      tx.onabort = () => {
         db.close();
         resolve(false);
       };
@@ -215,6 +250,10 @@ export async function idbGetAuthMeta<T>(key: string): Promise<T | null> {
         db.close();
         resolve(null);
       };
+      tx.onabort = () => {
+        db.close();
+        resolve(null);
+      };
     } catch {
       db.close();
       resolve(null);
@@ -237,6 +276,10 @@ export async function idbSetAuthMeta<T>(key: string, value: T): Promise<boolean>
         db.close();
         resolve(false);
       };
+      tx.onabort = () => {
+        db.close();
+        resolve(false);
+      };
     } catch {
       db.close();
       resolve(false);
@@ -256,6 +299,10 @@ export async function idbDeleteAuthMeta(key: string): Promise<void> {
         resolve();
       };
       tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+      tx.onabort = () => {
         db.close();
         resolve();
       };
@@ -288,6 +335,10 @@ export async function idbListAuthMeta<T>(keyPrefix: string): Promise<T[]> {
         }
       };
       req.onerror = () => {
+        db.close();
+        resolve([]);
+      };
+      tx.onabort = () => {
         db.close();
         resolve([]);
       };
@@ -324,4 +375,96 @@ export async function requestPersistentStorage(): Promise<StorageHealth> {
   } catch {
     return { supported: false, persisted: null, usageBytes: null, quotaBytes: null };
   }
+}
+
+export async function idbLoadPendingQueue(ownerId: string): Promise<PendingSyncItem[]> {
+  if (!ownerId) return [];
+  const db = await openKhataDb();
+  if (!db) return [];
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(PENDING_SYNC_STORE, 'readonly');
+      const req = tx.objectStore(PENDING_SYNC_STORE).getAll();
+      req.onsuccess = () => {
+        db.close();
+        const all = Array.isArray(req.result) ? (req.result as PendingSyncItem[]) : [];
+        resolve(all.filter((item) => item && item.ownerId === ownerId));
+      };
+      req.onerror = () => {
+        db.close();
+        resolve([]);
+      };
+    } catch {
+      db.close();
+      resolve([]);
+    }
+  });
+}
+
+export async function idbPutPendingItem(item: PendingSyncItem): Promise<boolean> {
+  const db = await openKhataDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(PENDING_SYNC_STORE, 'readwrite');
+      tx.objectStore(PENDING_SYNC_STORE).put(item);
+      tx.oncomplete = () => {
+        db.close();
+        resolve(true);
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve(false);
+      };
+    } catch {
+      db.close();
+      resolve(false);
+    }
+  });
+}
+
+export async function idbDeletePendingItem(id: string): Promise<boolean> {
+  const db = await openKhataDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(PENDING_SYNC_STORE, 'readwrite');
+      tx.objectStore(PENDING_SYNC_STORE).delete(id);
+      tx.oncomplete = () => {
+        db.close();
+        resolve(true);
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve(false);
+      };
+    } catch {
+      db.close();
+      resolve(false);
+    }
+  });
+}
+
+export async function idbDeletePendingItemsBatch(ids: string[]): Promise<boolean> {
+  if (ids.length === 0) return true;
+  const db = await openKhataDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(PENDING_SYNC_STORE, 'readwrite');
+      const store = tx.objectStore(PENDING_SYNC_STORE);
+      for (const id of ids) store.delete(id);
+      tx.oncomplete = () => {
+        db.close();
+        resolve(true);
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve(false);
+      };
+    } catch {
+      db.close();
+      resolve(false);
+    }
+  });
 }

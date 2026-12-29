@@ -156,6 +156,24 @@ export interface BackupImportReport {
   failedRecords: string[];
 }
 
+export type SyncPhase = 'offline' | 'pending' | 'syncing' | 'synced' | 'error';
+
+export type PendingSyncCollection = 'profile' | 'customers' | 'suppliers' | 'entries' | 'expenses' | 'trash';
+
+export interface PendingSyncItem {
+  /** Deterministic key: `${ownerId}:${collection}:${recordId}` so duplicate edits coalesce cleanly */
+  id: string;
+  ownerId: string;
+  collection: PendingSyncCollection;
+  recordId: string;
+  operation: 'create' | 'update' | 'delete';
+  payload: Record<string, unknown>;
+  createdAtMs: number;
+  updatedAtMs: number;
+  attempts: number;
+  lastError: string | null;
+}
+
 export interface SyncState {
   isOnline: boolean;
   mode: 'cloud' | 'local';
@@ -163,9 +181,59 @@ export interface SyncState {
   isFromCache: boolean;
   isSyncing: boolean;
   lastSyncedAt: string | null;
+  lastDownloadAt?: string | null;
+  lastUploadAt?: string | null;
   pendingLocalCount: number;
   syncError: string | null;
   conflictCount: number;
+  syncPhase?: SyncPhase;
+  cloudCustomerCount?: number | null;
+  cloudSupplierCount?: number | null;
+  cloudEntryCount?: number | null;
+  localCustomerCount?: number;
+  localSupplierCount?: number;
+  localEntryCount?: number;
+  initialDownloadComplete?: boolean;
+  downloadProgressLabel?: string | null;
 }
 
 export type ActiveTab = 'overview' | 'customers' | 'suppliers' | 'expenses' | 'trash' | 'backups';
+
+export type BackupTriggerType = 'manual' | 'automatic';
+export type BackupEntryStatus = 'completed' | 'failed';
+export type BackupScheduleStatus = 'disabled' | 'ok' | 'due' | 'overdue';
+export type FolderPermissionState = 'unavailable' | 'unconfigured' | 'prompt' | 'granted' | 'denied';
+
+export interface BackupHistoryEntry {
+  id: string;
+  timestamp: string;
+  fileName: string;
+  type: BackupTriggerType;
+  status: BackupEntryStatus;
+  destination: string;
+  sizeBytes?: number;
+  error?: string | null;
+}
+
+export interface BackupScheduleState {
+  remindersEnabled: boolean;
+  browserNotificationsEnabled: boolean;
+  /** When the current schedule clock started (first install or last successful backup) */
+  scheduleAnchorAt: string;
+  lastSuccessfulBackupAt: string | null;
+  nextBackupDueAt: string;
+  /** Tracks which due timestamp already ran an automatic attempt so we never spam loops */
+  lastAutoAttemptForDueAt: string | null;
+  folderName: string | null;
+  history: BackupHistoryEntry[];
+}
+
+export interface BackupScheduleEvaluation {
+  status: BackupScheduleStatus;
+  dueAtMs: number;
+  graceEndsAtMs: number;
+  remainingUntilDueMs: number;
+  graceRemainingMs: number;
+  message: string;
+}
+

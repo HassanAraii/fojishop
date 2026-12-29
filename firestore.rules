@@ -16,8 +16,15 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isAuthorizedOwnerEmail() {
+      return isVerified()
+        && 'email' in request.auth.token
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'rawahroohe43@gmail.com';
+    }
+
     function isOwner(userId) {
-      return isVerified() && request.auth.uid == userId;
+      return isAuthorizedOwnerEmail() && request.auth.uid == userId;
     }
 
     function isValidId(id) {

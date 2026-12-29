@@ -11,16 +11,19 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
-        registerType: 'autoUpdate',
+        registerType: 'prompt',
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'Rooh e Rawah — Dukaan ka Khata',
-          short_name: 'Rooh Khata',
+          name: 'Rooh e Rawah',
+          short_name: 'Rooh e Rawah',
           description: 'Offline-first shop khata for customer credit, supplier accounts, and expenses with automatic cloud sync.',
+          categories: ['business', 'finance', 'productivity'],
+          orientation: 'any',
           theme_color: '#196144',
           background_color: '#f6f8f7',
           display: 'standalone',
+          prefer_related_applications: false,
           start_url: '/',
           scope: '/',
           icons: [
@@ -46,8 +49,11 @@ export default defineConfig(() => {
         },
         workbox: {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
+          cleanupOutdatedCaches: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           navigateFallback: '/index.html',
+          navigateFallbackDenylist: [/^\/api\//, /^\/__\//],
+          // Security: ONLY cache static app shell assets and fonts — never Firestore, Auth, or financial records
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

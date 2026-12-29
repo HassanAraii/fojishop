@@ -1,28 +1,42 @@
 import React, { useState } from 'react';
-import { Download, X } from 'lucide-react';
+import { CheckCircle2, Download, X } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
 interface PWAInstallButtonProps {
   compact?: boolean;
+  showInstalledBadge?: boolean;
 }
 
-export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = false }) => {
-  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
+  compact = false,
+  showInstalledBadge = false,
+}) => {
+  const { isInstallable, isInstalled, isStandalone, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
 
-  if (isInstalled) return null;
+  if (isInstalled || isStandalone) {
+    if (!showInstalledBadge) return null;
+    return (
+      <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#c9dfd4] bg-[#f1f7f4] px-3 py-2 text-xs font-medium text-[#144d36] whitespace-nowrap shrink-0">
+        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span>Installed on this device</span>
+      </span>
+    );
+  }
 
   if (isInstallable) {
     return (
       <button
         type="button"
         onClick={() => void install()}
+        aria-label="Install Rooh e Rawah"
+        title="Install Rooh e Rawah on this device"
         className={`inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[#c9d6cf] bg-white font-medium text-[#196144] transition-colors hover:bg-[#edf3f0] whitespace-nowrap shrink-0 ${
           compact ? 'px-2.5 py-1.5 text-xs' : 'px-3.5 py-2 text-xs'
         }`}
       >
-        <Download className="h-3.5 w-3.5" aria-hidden="true" />
-        <span>Install app</span>
+        <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span className={compact ? 'hidden sm:inline' : ''}>Install Rooh e Rawah</span>
       </button>
     );
   }
@@ -33,10 +47,13 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
         <button
           type="button"
           onClick={() => setShowIOSGuide(true)}
-          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#c9d6cf] bg-white px-3 py-1.5 text-xs font-medium text-[#196144] transition-colors hover:bg-[#edf3f0] whitespace-nowrap shrink-0"
+          aria-label="Install Rooh e Rawah"
+          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#c9d6cf] bg-white font-medium text-[#196144] transition-colors hover:bg-[#edf3f0] whitespace-nowrap shrink-0 ${
+            compact ? 'px-2.5 py-1.5 text-xs' : 'px-3.5 py-2 text-xs'
+          }`}
         >
-          <Download className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>Install app</span>
+          <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span className={compact ? 'hidden sm:inline' : ''}>Install Rooh e Rawah</span>
         </button>
 
         {showIOSGuide && (
@@ -63,7 +80,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
               <ol className="mt-3 list-decimal space-y-2 pl-5 text-sm leading-relaxed text-[#42524c]">
                 <li>Tap the Share button in Safari.</li>
                 <li>Scroll down and tap Add to Home Screen.</li>
-                <li>Open Rooh Khata anytime — even when offline.</li>
+                <li>Open Rooh e Rawah anytime — even when offline.</li>
               </ol>
               <button
                 type="button"

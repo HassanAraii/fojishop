@@ -29,6 +29,8 @@ interface PartyListViewProps {
     customers?: Customer[];
     suppliers?: Supplier[];
   }) => void;
+  cloudTotalCount?: number | null;
+  pendingCount?: number;
 }
 
 type FilterMode = 'all' | 'pending' | 'settled' | 'inactive';
@@ -46,6 +48,8 @@ export const PartyListView: React.FC<PartyListViewProps> = ({
   onSelectParty,
   onSelectTransactionParty,
   onMergeCloudRecords,
+  cloudTotalCount = null,
+  pendingCount = 0,
 }) => {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<FilterMode>('all');
@@ -190,6 +194,15 @@ export const PartyListView: React.FC<PartyListViewProps> = ({
           </button>
         </div>
       </div>
+
+      {(!isCloudOnline && list.length > 0) ||
+      (cloudTotalCount !== null && cloudTotalCount > list.length) ? (
+        <div className="border-b border-[#eef2ef] bg-[#fafbfa] px-5 py-2 text-[11px] text-[#5d6c65] sm:px-6">
+          {cloudTotalCount !== null && cloudTotalCount > list.length
+            ? `Showing ${list.length.toLocaleString('en-PK')} of ${cloudTotalCount.toLocaleString('en-PK')} cloud ${isCustomer ? 'customers' : 'suppliers'} saved on this device. Some cloud records have not been downloaded yet.`
+            : `Offline — showing ${list.length.toLocaleString('en-PK')} ${isCustomer ? 'customers' : 'suppliers'} saved on this device${pendingCount > 0 ? ` (${pendingCount} pending upload)` : ''}.`}
+        </div>
+      ) : null}
 
       {/* On-demand historical transaction search (keeps default view clean & minimal) */}
       {showTxSearch && (

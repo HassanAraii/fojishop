@@ -1,18 +1,33 @@
 import React, { useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Bell,
   CheckCircle2,
   Cloud,
+  Eye,
+  EyeOff,
   FileDown,
   FileUp,
+  FolderOpen,
   HardDrive,
+  History,
   Lock,
   LogOut,
   RefreshCw,
+  ShieldCheck,
   Trash2,
 } from 'lucide-react';
 import type { StorageHealth } from '../lib/indexedDbStore';
-import type { BackupImportReport, SyncConflict, SyncState } from '../types/khata';
+import type {
+  BackupImportReport,
+  BackupScheduleEvaluation,
+  BackupScheduleState,
+  FolderPermissionState,
+  SyncConflict,
+  SyncState,
+} from '../types/khata';
+import { ADMIN_PASSWORD_MIN_LENGTH } from '../lib/adminPassword';
+import { formatRemainingDuration } from '../utils/backupScheduler';
 import { LIMITS } from '../utils/khata';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -37,18 +52,35 @@ interface BackupsSyncViewProps {
   onSignOut: () => void;
   pinEnabled: boolean;
   canManagePin: boolean;
-  isLocalPasswordOffline?: boolean;
-  onChangeOfflinePassword?: (
-    currentPassword: string,
-    newPassword: string
-  ) => Promise<{ ok: boolean; error: string | null }>;
   onEnableOrChangePin: (pin: string) => Promise<{ ok: boolean; error: string | null }>;
   onDisablePin: () => Promise<{ ok: boolean; error: string | null }>;
+  hasAdminPassword: boolean;
+  canManageAdminPassword: boolean;
+  adminRecoveredViaGoogle?: boolean;
+  onChangeAdminPassword: (params: {
+    currentPassword: string;
+    newPassword: string;
+    confirmPassword: string;
+    resetViaVerifiedGoogle?: boolean;
+  }) => Promise<{ ok: boolean; error: string | null }>;
   onExportFullBackup: () => void;
   onImportFile: (file: File, mode: 'merge' | 'restore') => Promise<BackupImportReport>;
   onResolveConflict: (conflictId: string, resolution: 'local' | 'cloud') => void;
   onLoadDemoData: () => void;
   onOpenTrash: () => void;
+  backupSchedule: BackupScheduleState;
+  backupEvaluation: BackupScheduleEvaluation;
+  folderPermission: FolderPermissionState;
+  folderApiSupported: boolean;
+  notificationPermission: NotificationPermission | 'unsupported';
+  isBackingUp: boolean;
+  lastBackupAlert: { text: string; tone: 'success' | 'warning' | 'error' } | null;
+  onBackupNow: () => void;
+  onSelectBackupFolder: () => void;
+  onRegrantFolderPermission: () => void;
+  onClearBackupFolder: () => void;
+  onSetRemindersEnabled: (enabled: boolean) => void;
+  onToggleBrowserNotifications: (enabled: boolean) => void;
 }
 
 function formatBytesMB(bytes: number | null): string {
@@ -74,15 +106,30 @@ export const BackupsSyncView: React.FC<BackupsSyncViewProps> = ({
   onSignOut,
   pinEnabled,
   canManagePin,
-  isLocalPasswordOffline = false,
-  onChangeOfflinePassword,
   onEnableOrChangePin,
   onDisablePin,
+  hasAdminPassword,
+  canManageAdminPassword,
+  adminRecoveredViaGoogle = false,
+  onChangeAdminPassword,
   onExportFullBackup,
   onImportFile,
   onResolveConflict,
   onLoadDemoData,
   onOpenTrash,
+  backupSchedule,
+  backupEvaluation,
+  folderPermission,
+  folderApiSupported,
+  notificationPermission,
+  isBackingUp,
+  lastBackupAlert,
+  onBackupNow,
+  onSelectBackupFolder,
+  onRegrantFolderPermission,
+  onClearBackupFolder,
+  onSetRemindersEnabled,
+  onToggleBrowserNotifications,
 }) => {
   const [draftShop, setDraftShop] = useState(shopName);
   const [draftPhone, setDraftPhone] = useState(ownerPhone);
@@ -97,46 +144,17 @@ export const BackupsSyncView: React.FC<BackupsSyncViewProps> = ({
   const [pinConfirm, setPinConfirm] = useState('');
   const [pinFeedback, setPinFeedback] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
   const [savingPin, setSavingPin] = useState(false);
-  const [showOfflinePwForm, setShowOfflinePwForm] = useState(false);
-  const [currentPw, setCurrentPw] = useState('');
-  const [newPw, setNewPw] = useState('');
-  const [confirmPw, setConfirmPw] = useState('');
-  const [pwFeedback, setPwFeedback] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
-  const [savingPw, setSavingPw] = useState(false);
+  const [showAdminForm, setShowAdminForm] = useState(adminRecoveredViaGoogle);
+  const [adminCurrentDraft, setAdminCurrentDraft] = useState('');
+  const [adminNewDraft, setAdminNewDraft] = useState('');
+  const [adminConfirmDraft, setAdminConfirmDraft] = useState('');
+  const [adminShowCurrent, setAdminShowCurrent] = useState(false);
+  const [adminShowNew, setAdminShowNew] = useState(false);
+  const [adminShowConfirm, setAdminShowConfirm] = useState(false);
+  const [adminResetViaGoogle, setAdminResetViaGoogle] = useState(adminRecoveredViaGoogle);
+  const [adminFeedback, setAdminFeedback] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
+  const [savingAdmin, setSavingAdmin] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-
-  const handleChangeLocalPassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!onChangeOfflinePassword) return;
-    setPwFeedback(null);
-    if (!currentPw) {
-      setPwFeedback({ text: 'Enter your current offline password.', tone: 'err' });
-      return;
-    }
-    if (newPw.length < 4) {
-      setPwFeedback({ text: 'New password must be at least 4 characters.', tone: 'err' });
-      return;
-    }
-    if (newPw !== confirmPw) {
-      setPwFeedback({ text: 'Both new password fields must match.', tone: 'err' });
-      return;
-    }
-    setSavingPw(true);
-    try {
-      const res = await onChangeOfflinePassword(currentPw, newPw);
-      if (res.ok) {
-        setCurrentPw('');
-        setNewPw('');
-        setConfirmPw('');
-        setShowOfflinePwForm(false);
-        setPwFeedback({ text: 'Offline password updated.', tone: 'ok' });
-      } else {
-        setPwFeedback({ text: res.error || 'Could not update offline password.', tone: 'err' });
-      }
-    } finally {
-      setSavingPw(false);
-    }
-  };
 
   const hasUnsyncedChanges = syncState.hasPendingWrites || syncState.pendingLocalCount > 0;
 
@@ -183,6 +201,38 @@ export const BackupsSyncView: React.FC<BackupsSyncViewProps> = ({
     }
   };
 
+  const handleSaveAdminPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdminFeedback(null);
+    setSavingAdmin(true);
+    try {
+      const res = await onChangeAdminPassword({
+        currentPassword: adminCurrentDraft,
+        newPassword: adminNewDraft,
+        confirmPassword: adminConfirmDraft,
+        resetViaVerifiedGoogle: adminResetViaGoogle || !hasAdminPassword,
+      });
+      if (res.ok) {
+        setAdminCurrentDraft('');
+        setAdminNewDraft('');
+        setAdminConfirmDraft('');
+        setAdminResetViaGoogle(false);
+        setShowAdminForm(false);
+        setAdminFeedback({
+          text: 'Admin Password updated safely on this device.',
+          tone: 'ok',
+        });
+      } else {
+        setAdminFeedback({
+          text: res.error || 'Could not update Admin Password.',
+          tone: 'err',
+        });
+      }
+    } finally {
+      setSavingAdmin(false);
+    }
+  };
+
   const triggerFilePicker = (mode: 'merge' | 'restore') => {
     setImportMode(mode);
     setPendingRestoreConfirm(false);
@@ -211,26 +261,46 @@ export const BackupsSyncView: React.FC<BackupsSyncViewProps> = ({
     onSaveProfile(draftShop, draftPhone);
   };
 
-  const lastSyncLabel = syncState.lastSyncedAt
-    ? new Date(syncState.lastSyncedAt).toLocaleString('en-PK', {
-        day: '2-digit',
-        month: 'short',
-        hour: '2-digit',
-        minute: '2-digit',
-      })
-    : 'Not synced yet';
+  const formatStamp = (iso: string | null | undefined) =>
+    iso
+      ? new Date(iso).toLocaleString('en-PK', {
+          day: '2-digit',
+          month: 'short',
+          hour: '2-digit',
+          minute: '2-digit',
+        })
+      : 'Not yet';
 
-  const connectionLabel = !syncState.isOnline
-    ? 'Offline (saved locally)'
-    : syncState.mode === 'local'
-      ? 'Local device only'
-      : syncState.syncError
-        ? 'Sync error — local copy safe'
-        : syncState.isSyncing || syncState.hasPendingWrites
-          ? 'Syncing pending changes'
-          : syncState.isFromCache
-            ? 'Cached offline — waiting for server'
-            : 'Synced with cloud';
+  const lastDownloadLabel = formatStamp(syncState.lastDownloadAt);
+  const lastUploadLabel = formatStamp(syncState.lastUploadAt);
+
+  const connectionLabel =
+    syncState.syncPhase === 'offline' || !syncState.isOnline
+      ? 'Offline — Saved locally'
+      : syncState.syncPhase === 'error' || syncState.syncError
+        ? 'Error — Synchronization failed; local copy preserved'
+        : syncState.syncPhase === 'syncing' || syncState.isSyncing
+          ? 'Syncing — Uploading or downloading'
+          : syncState.syncPhase === 'pending' ||
+              syncState.hasPendingWrites ||
+              syncState.pendingLocalCount > 0
+            ? 'Pending — Waiting for internet synchronization'
+            : 'Synced — Confirmed by Firestore';
+
+  const cloudMissingCustomers =
+    syncState.cloudCustomerCount !== null &&
+    syncState.cloudCustomerCount !== undefined &&
+    syncState.cloudCustomerCount > (syncState.localCustomerCount ?? counts.customers);
+  const cloudMissingSuppliers =
+    syncState.cloudSupplierCount !== null &&
+    syncState.cloudSupplierCount !== undefined &&
+    syncState.cloudSupplierCount > (syncState.localSupplierCount ?? counts.suppliers);
+  const cloudMissingEntries =
+    syncState.cloudEntryCount !== null &&
+    syncState.cloudEntryCount !== undefined &&
+    syncState.cloudEntryCount > (syncState.localEntryCount ?? counts.entries);
+  const hasMissingCloudRecords =
+    cloudMissingCustomers || cloudMissingSuppliers || cloudMissingEntries;
 
   const persistedLabel = !storageHealth?.supported
     ? 'Not reported by this browser'
@@ -261,20 +331,19 @@ export const BackupsSyncView: React.FC<BackupsSyncViewProps> = ({
               )}
               <span>
                 {syncState.mode === 'cloud'
-                  ? `Cloud sync active (${userEmail || 'Google account'})`
-                  : 'Offline-only mode on this device'}
+                  ? `Automatic two-way sync (${userEmail || 'Google account'})`
+                  : `Offline account unlocked (${userEmail || 'Google account'})`}
               </span>
             </div>
             <p className="mt-2 text-sm leading-relaxed text-[#4f5e58]">
-              {isLocalPasswordOffline
-                ? 'Every customer, supplier, and saman entry saves locally to this device in IndexedDB, protected by your offline password and kept separate from Google account data. Sign in with Google to use cloud sync across devices, or export a JSON backup to move records.'
-                : "Every customer, supplier, and saman entry saves automatically to this device's IndexedDB storage first. Keep working normally even without internet—when internet returns, pending changes upload automatically to your private cloud database."}
+              Every customer, supplier, and saman entry saves automatically in Firestore and your
+              device&apos;s IndexedDB storage for this same Google account. Work normally offline—when
+              internet returns, pending changes upload automatically with no manual Sync button needed.
             </p>
             <p className="mt-2 text-xs text-[#64736c]">
-              Last saved/synced: <span className="font-mono">{lastSyncLabel}</span> · Status:{' '}
-              <strong>{connectionLabel}</strong>
+              Status: <strong>{connectionLabel}</strong>
               {syncState.mode === 'cloud' && lastSyncMode
-                ? ` · Sync: ${
+                ? ` · Mode: ${
                     lastSyncMode === 'delta'
                       ? 'Incremental delta'
                       : lastSyncMode === 'full'
@@ -283,6 +352,32 @@ export const BackupsSyncView: React.FC<BackupsSyncViewProps> = ({
                   }`
                 : ''}
             </p>
+            <p className="mt-1 text-xs text-[#64736c]">
+              Initial offline download:{' '}
+              <strong>
+                {syncState.initialDownloadComplete
+                  ? 'Complete'
+                  : syncState.isSyncing && syncState.isOnline
+                    ? syncState.downloadProgressLabel || 'Downloading...'
+                    : 'Not finished yet — stay online to download all history'}
+              </strong>
+            </p>
+            <p className="mt-1 text-xs text-[#64736c]">
+              Last download: <span className="font-mono">{lastDownloadLabel}</span> · Last upload:{' '}
+              <span className="font-mono">{lastUploadLabel}</span> · Pending uploads:{' '}
+              <strong className="font-mono">{syncState.pendingLocalCount}</strong>
+            </p>
+            {syncState.syncError && (
+              <p role="alert" className="mt-1.5 text-xs font-medium text-[#b91c1c]">
+                Sync error: {syncState.syncError}
+              </p>
+            )}
+            {hasMissingCloudRecords && (
+              <p role="status" className="mt-1.5 text-xs font-medium text-[#9a5700]">
+                Some cloud records have not been downloaded to this device yet. Connect online and
+                press Full re-sync to fetch every record.
+              </p>
+            )}
             <p className="mt-1 text-xs text-[#64736c]">
               Device storage: <strong>{persistedLabel}</strong>
               {storageHealth?.usageBytes !== null && storageHealth?.quotaBytes !== null
@@ -310,20 +405,23 @@ export const BackupsSyncView: React.FC<BackupsSyncViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <PWAInstallButton />
+            <PWAInstallButton showInstalledBadge />
             {syncState.mode === 'cloud' ? (
               <>
-                <button
-                  type="button"
-                  onClick={onSyncNow}
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#196144] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#144d36]"
-                >
-                  <RefreshCw
-                    className={`h-3.5 w-3.5 ${syncState.isSyncing ? 'animate-spin' : ''}`}
-                    aria-hidden="true"
-                  />
-                  <span>Sync now</span>
-                </button>
+                {syncState.syncError && (
+                  <button
+                    type="button"
+                    disabled={syncState.isSyncing || !syncState.isOnline}
+                    onClick={onSyncNow}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#196144] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#144d36] disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${syncState.isSyncing ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>Retry sync</span>
+                  </button>
+                )}
                 {onForceFullResync && (
                   <button
                     type="button"
@@ -351,14 +449,16 @@ export const BackupsSyncView: React.FC<BackupsSyncViewProps> = ({
               </>
             ) : (
               <>
-                <button
-                  type="button"
-                  onClick={onSignInGoogle}
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#196144] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#144d36]"
-                >
-                  <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Sign in with Google to sync</span>
-                </button>
+                {syncState.isOnline && (
+                  <button
+                    type="button"
+                    onClick={onSignInGoogle}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#196144] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#144d36]"
+                  >
+                    <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Sign in with Google to sync</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -412,21 +512,45 @@ export const BackupsSyncView: React.FC<BackupsSyncViewProps> = ({
 
         <div className="mt-5 grid grid-cols-2 gap-4 border-t border-[#eef2ef] pt-5 sm:grid-cols-4">
           <div>
-            <p className="text-xs text-[#64736c]">Customers</p>
+            <p className="text-xs text-[#64736c]">Customers (local)</p>
             <p className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-[#111815]">
               {counts.customers}
             </p>
-          </div>
-          <div>
-            <p className="text-xs text-[#64736c]">Suppliers</p>
-            <p className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-[#111815]">
-              {counts.suppliers}
+            <p className="text-[11px] text-[#64736c]">
+              Cloud:{' '}
+              <span className="font-mono">
+                {syncState.cloudCustomerCount !== null && syncState.cloudCustomerCount !== undefined
+                  ? syncState.cloudCustomerCount
+                  : '—'}
+              </span>
             </p>
           </div>
           <div>
-            <p className="text-xs text-[#64736c]">Ledger entries</p>
+            <p className="text-xs text-[#64736c]">Suppliers (local)</p>
+            <p className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-[#111815]">
+              {counts.suppliers}
+            </p>
+            <p className="text-[11px] text-[#64736c]">
+              Cloud:{' '}
+              <span className="font-mono">
+                {syncState.cloudSupplierCount !== null && syncState.cloudSupplierCount !== undefined
+                  ? syncState.cloudSupplierCount
+                  : '—'}
+              </span>
+            </p>
+          </div>
+          <div>
+            <p className="text-xs text-[#64736c]">Ledger entries (local)</p>
             <p className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-[#111815]">
               {counts.entries}
+            </p>
+            <p className="text-[11px] text-[#64736c]">
+              Cloud:{' '}
+              <span className="font-mono">
+                {syncState.cloudEntryCount !== null && syncState.cloudEntryCount !== undefined
+                  ? syncState.cloudEntryCount
+                  : '—'}
+              </span>
             </p>
           </div>
           <div>
@@ -504,6 +628,237 @@ export const BackupsSyncView: React.FC<BackupsSyncViewProps> = ({
           </div>
         </section>
       )}
+
+      {/* Weekly Backup Schedule, Auto-Save Folder & History */}
+      <section className="rounded-xl border border-[#e3e8e5] bg-white p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="max-w-xl">
+            <div className="flex items-center gap-2 text-base font-semibold text-[#111815]">
+              <History className="h-4 w-4 text-[#196144]" aria-hidden="true" />
+              <span>Weekly Backup Reminder &amp; Auto-Save</span>
+            </div>
+            <p className="mt-1 text-sm text-[#5d6c65]">
+              Reminds you every 7 days, gives you 24 hours to export manually, and then tries an
+              automatic local JSON backup while the app is open.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={isBackingUp}
+              onClick={onBackupNow}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#196144] px-4 py-2 text-xs font-semibold text-white hover:bg-[#144d36] disabled:opacity-60"
+            >
+              <FileDown className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{isBackingUp ? 'Backing up...' : 'Backup Now'}</span>
+            </button>
+          </div>
+        </div>
+
+        {(backupEvaluation.status === 'due' || backupEvaluation.status === 'overdue') && (
+          <div
+            role="status"
+            className={`mt-4 rounded-lg border px-4 py-3 text-xs ${
+              backupEvaluation.status === 'overdue'
+                ? 'border-[#f1c7c2] bg-[#fdf7f6] text-[#991b1b]'
+                : 'border-[#e7d6b1] bg-[#fffaf0] text-[#5c4311]'
+            }`}
+          >
+            <p className="font-semibold">
+              {backupEvaluation.status === 'overdue'
+                ? 'Weekly backup is overdue — 24-hour grace period has ended.'
+                : 'Your weekly shop backup is due.'}
+            </p>
+            <p className="mt-0.5 leading-relaxed">
+              {backupEvaluation.status === 'due'
+                ? `You have ${formatRemainingDuration(backupEvaluation.graceRemainingMs)} left to run a manual export before an automatic local backup is attempted.`
+                : 'Run Backup Now to save a verified local JSON copy and reset your 7-day schedule.'}
+            </p>
+          </div>
+        )}
+
+        {lastBackupAlert && (
+          <p
+            role="status"
+            className={`mt-3 rounded-lg border px-3.5 py-2 text-xs font-medium ${
+              lastBackupAlert.tone === 'success'
+                ? 'border-[#c9dfd4] bg-[#f1f7f4] text-[#144d36]'
+                : lastBackupAlert.tone === 'error'
+                  ? 'border-[#f1c7c2] bg-[#fdf7f6] text-[#991b1b]'
+                  : 'border-[#e7d6b1] bg-[#fffaf0] text-[#5c4311]'
+            }`}
+          >
+            {lastBackupAlert.text}
+          </p>
+        )}
+
+        {!syncState.initialDownloadComplete && syncState.isOnline && syncState.mode === 'cloud' && (
+          <p className="mt-3 text-xs text-[#9a5700]">
+            Note: Initial cloud history download has not finished yet. Stay online until it completes
+            so backups include every historical record.
+          </p>
+        )}
+
+        <div className="mt-5 grid grid-cols-1 gap-4 border-t border-[#eef2ef] pt-5 sm:grid-cols-3">
+          <div>
+            <p className="text-xs text-[#64736c]">Last successful backup</p>
+            <p className="mt-0.5 font-mono text-sm font-semibold text-[#111815]">
+              {formatStamp(backupSchedule.lastSuccessfulBackupAt)}
+            </p>
+          </div>
+          <div>
+            <p className="text-xs text-[#64736c]">Next scheduled backup</p>
+            <p className="mt-0.5 font-mono text-sm font-semibold text-[#111815]">
+              {backupSchedule.remindersEnabled
+                ? formatStamp(backupSchedule.nextBackupDueAt)
+                : 'Reminders off'}
+            </p>
+          </div>
+          <div>
+            <p className="text-xs text-[#64736c]">Auto-save folder</p>
+            <p className="mt-0.5 text-sm font-semibold text-[#111815]">
+              {!folderApiSupported
+                ? 'Browser downloads only'
+                : backupSchedule.folderName
+                  ? `${backupSchedule.folderName} (${
+                      folderPermission === 'granted'
+                        ? 'Ready'
+                        : folderPermission === 'prompt'
+                          ? 'Permission needed'
+                          : 'Access denied'
+                    })`
+                  : 'Not selected'}
+            </p>
+          </div>
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-center gap-3 border-t border-[#eef2ef] pt-4">
+          {folderApiSupported ? (
+            <>
+              <button
+                type="button"
+                onClick={onSelectBackupFolder}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#d4ddd8] bg-white px-3.5 py-2 text-xs font-semibold text-[#22302a] hover:bg-[#f2f5f3]"
+              >
+                <FolderOpen className="h-3.5 w-3.5 text-[#196144]" aria-hidden="true" />
+                <span>
+                  {backupSchedule.folderName ? 'Change backup folder' : 'Select backup folder'}
+                </span>
+              </button>
+              {backupSchedule.folderName && folderPermission !== 'granted' && (
+                <button
+                  type="button"
+                  onClick={onRegrantFolderPermission}
+                  className="cursor-pointer rounded-lg border border-[#e7d6b1] bg-[#fffaf0] px-3.5 py-2 text-xs font-semibold text-[#5c4311] hover:bg-[#fcf3df]"
+                >
+                  Re-grant folder access
+                </button>
+              )}
+              {backupSchedule.folderName && (
+                <button
+                  type="button"
+                  onClick={onClearBackupFolder}
+                  className="cursor-pointer rounded-lg border border-[#d4ddd8] bg-white px-3 py-2 text-xs font-medium text-[#5d6c65] hover:bg-[#f2f5f3]"
+                >
+                  Remove folder
+                </button>
+              )}
+            </>
+          ) : (
+            <p className="text-xs text-[#64736c]">
+              This browser does not support automatic folder saving. Backups will download as dated
+              JSON files instead.
+            </p>
+          )}
+
+          <label className="ml-auto inline-flex cursor-pointer items-center gap-2 text-xs text-[#3b4a44]">
+            <input
+              type="checkbox"
+              checked={backupSchedule.remindersEnabled}
+              onChange={(e) => onSetRemindersEnabled(e.target.checked)}
+              className="h-4 w-4 accent-[#196144]"
+            />
+            <span>Weekly reminders</span>
+          </label>
+
+          <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[#3b4a44]">
+            <input
+              type="checkbox"
+              disabled={notificationPermission === 'unsupported'}
+              checked={
+                backupSchedule.browserNotificationsEnabled && notificationPermission === 'granted'
+              }
+              onChange={(e) => onToggleBrowserNotifications(e.target.checked)}
+              className="h-4 w-4 accent-[#196144] disabled:opacity-50"
+            />
+            <Bell className="h-3.5 w-3.5 text-[#5d6c65]" aria-hidden="true" />
+            <span>Browser notifications</span>
+          </label>
+        </div>
+
+        <p className="mt-3 text-[11px] leading-relaxed text-[#64736c]">
+          Recommended folder on your laptop: <strong>Documents/Rooh e Rawah/Backups</strong>. Every
+          backup uses a unique dated filename and never overwrites older copies. Because this is a
+          web app, automatic backups can only check and run while the browser app is open (not when
+          Chrome is closed or the laptop is switched off). Financial backups are never emailed or
+          uploaded to Drive.
+        </p>
+
+        {/* Recent Backup History */}
+        <div className="mt-5 border-t border-[#eef2ef] pt-4">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-[#5d6c65]">
+            Recent backup history
+          </h3>
+          {backupSchedule.history.length === 0 ? (
+            <p className="mt-2 text-xs text-[#64736c]">
+              No backups recorded on this device yet. Click <strong>Backup Now</strong> to create
+              your first verified copy.
+            </p>
+          ) : (
+            <div className="mt-2 overflow-x-auto">
+              <table className="w-full min-w-[540px] text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#eef2ef] text-[#64736c]">
+                    <th className="py-2 pr-3 font-medium">Date &amp; time</th>
+                    <th className="py-2 pr-3 font-medium">Filename</th>
+                    <th className="py-2 pr-3 font-medium">Type</th>
+                    <th className="py-2 pr-3 font-medium">Status</th>
+                    <th className="py-2 font-medium">Destination</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#f1f4f2]">
+                  {backupSchedule.history.map((item) => (
+                    <tr key={item.id} className="text-[#22302a]">
+                      <td className="py-2 pr-3 font-mono whitespace-nowrap">
+                        {formatStamp(item.timestamp)}
+                      </td>
+                      <td className="py-2 pr-3 font-mono break-all">{item.fileName}</td>
+                      <td className="py-2 pr-3 capitalize">{item.type}</td>
+                      <td className="py-2 pr-3">
+                        <span
+                          className={
+                            item.status === 'completed'
+                              ? 'font-semibold text-[#144d36]'
+                              : 'font-semibold text-[#b91c1c]'
+                          }
+                        >
+                          {item.status === 'completed' ? 'Completed' : 'Failed'}
+                        </span>
+                      </td>
+                      <td className="py-2">
+                        {item.destination}
+                        {item.error ? (
+                          <span className="block text-[11px] text-[#b91c1c]">{item.error}</span>
+                        ) : null}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </section>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         {/* JSON Backup Export/Import */}
@@ -698,232 +1053,354 @@ export const BackupsSyncView: React.FC<BackupsSyncViewProps> = ({
         </section>
       </div>
 
-      {/* Offline Security: Local Password (offline mode) OR Optional 4-digit PIN (Google accounts) */}
-      {isLocalPasswordOffline ? (
-        <section className="rounded-xl border border-[#e3e8e5] bg-white p-6">
-          <div className="flex flex-wrap items-start justify-between gap-4">
-            <div className="max-w-xl">
-              <div className="flex items-center gap-2 text-base font-semibold text-[#111815]">
-                <Lock className="h-4 w-4 text-[#196144]" aria-hidden="true" />
-                <span>Offline Password Protection</span>
-              </div>
-              <p className="mt-1 text-sm text-[#5d6c65]">
-                Your local offline khata is protected by a password on this device and kept separate
-                from any Google account data.
-              </p>
-              <p className="mt-1.5 text-xs leading-relaxed text-[#64736c]">
-                Only a salted PBKDF2-SHA256 hash is saved—never the plain password. Repeated wrong
-                tries trigger a short wait (up to 5 minutes). Clearing browser data removes this
-                password and unsynced local records.
-              </p>
+      {/* Offline Security: 4-digit PIN lock for the SAME Google account */}
+      <section className="rounded-xl border border-[#e3e8e5] bg-white p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="max-w-xl">
+            <div className="flex items-center gap-2 text-base font-semibold text-[#111815]">
+              <Lock className="h-4 w-4 text-[#196144]" aria-hidden="true" />
+              <span>Offline PIN Lock for This Device</span>
             </div>
+            <p className="mt-1 text-sm text-[#5d6c65]">
+              {pinEnabled
+                ? `Enabled for ${userEmail || 'your Google account'}. When reopening without internet, your 4-digit PIN unlocks this exact same shop register.`
+                : `Set a 4-digit PIN for ${userEmail || 'your Google account'} to securely unlock your saved shop records when internet is unavailable.`}
+            </p>
+            <p className="mt-1.5 text-xs leading-relaxed text-[#64736c]">
+              Your PIN is never saved in plain text (only a salted PBKDF2-SHA256 verifier). Repeated
+              wrong tries trigger a short wait (up to 5 minutes). If you forget your PIN, connect to
+              the internet and sign in with Google to reset it. Clearing browser data removes the PIN
+              and local unsynced copies—your synced cloud records remain safe in Firestore.
+            </p>
+          </div>
 
-            {onChangeOfflinePassword && (
+          {canManagePin ? (
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => {
-                  setShowOfflinePwForm((prev) => !prev);
-                  setPwFeedback(null);
+                  setShowPinForm((prev) => !prev);
+                  setPinFeedback(null);
                 }}
                 className="cursor-pointer rounded-lg bg-[#196144] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#144d36]"
               >
-                Change offline password
+                {pinEnabled ? 'Change PIN' : 'Set 4-digit PIN'}
               </button>
-            )}
-          </div>
-
-          {showOfflinePwForm && onChangeOfflinePassword && (
-            <form
-              onSubmit={(e) => void handleChangeLocalPassword(e)}
-              className="mt-4 flex flex-wrap items-end gap-3 border-t border-[#eef2ef] pt-4"
-            >
-              <div>
-                <label htmlFor="curr-offline-pw" className="block text-xs font-medium text-[#3b4a44]">
-                  Current password
-                </label>
-                <input
-                  id="curr-offline-pw"
-                  type="password"
-                  value={currentPw}
-                  onChange={(e) => setCurrentPw(e.target.value)}
-                  className="mt-1 w-40 rounded-lg border border-[#d4ddd8] px-3 py-2 text-sm text-[#111815] focus:border-[#196144] focus:outline-none"
-                />
-              </div>
-              <div>
-                <label htmlFor="new-offline-pw" className="block text-xs font-medium text-[#3b4a44]">
-                  New password
-                </label>
-                <input
-                  id="new-offline-pw"
-                  type="password"
-                  value={newPw}
-                  onChange={(e) => setNewPw(e.target.value)}
-                  className="mt-1 w-40 rounded-lg border border-[#d4ddd8] px-3 py-2 text-sm text-[#111815] focus:border-[#196144] focus:outline-none"
-                />
-              </div>
-              <div>
-                <label htmlFor="confirm-offline-pw" className="block text-xs font-medium text-[#3b4a44]">
-                  Confirm new password
-                </label>
-                <input
-                  id="confirm-offline-pw"
-                  type="password"
-                  value={confirmPw}
-                  onChange={(e) => setConfirmPw(e.target.value)}
-                  className="mt-1 w-40 rounded-lg border border-[#d4ddd8] px-3 py-2 text-sm text-[#111815] focus:border-[#196144] focus:outline-none"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={savingPw}
-                className="cursor-pointer rounded-lg bg-[#196144] px-4 py-2 text-xs font-semibold text-white hover:bg-[#144d36] disabled:opacity-60"
-              >
-                {savingPw ? 'Saving...' : 'Update password'}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowOfflinePwForm(false);
-                  setCurrentPw('');
-                  setNewPw('');
-                  setConfirmPw('');
-                  setPwFeedback(null);
-                }}
-                className="cursor-pointer rounded-lg border border-[#d4ddd8] bg-white px-3.5 py-2 text-xs font-medium text-[#3b4a44] hover:bg-[#f2f5f3]"
-              >
-                Cancel
-              </button>
-            </form>
-          )}
-
-          {pwFeedback && (
-            <p
-              role="status"
-              className={`mt-3 text-xs font-medium ${
-                pwFeedback.tone === 'ok' ? 'text-[#144d36]' : 'text-[#9f2719]'
-              }`}
-            >
-              {pwFeedback.text}
-            </p>
-          )}
-        </section>
-      ) : (
-        <section className="rounded-xl border border-[#e3e8e5] bg-white p-6">
-          <div className="flex flex-wrap items-start justify-between gap-4">
-            <div className="max-w-xl">
-              <div className="flex items-center gap-2 text-base font-semibold text-[#111815]">
-                <Lock className="h-4 w-4 text-[#196144]" aria-hidden="true" />
-                <span>Offline App PIN Lock (Optional)</span>
-              </div>
-              <p className="mt-1 text-sm text-[#5d6c65]">
-                {pinEnabled
-                  ? 'Enabled for this device. When reopening without internet, a 4-digit PIN is required before viewing saved records.'
-                  : 'Add an optional 4-digit PIN to protect your saved khata on this device when opening the app offline.'}
-              </p>
-              <p className="mt-1.5 text-xs leading-relaxed text-[#64736c]">
-                Your PIN is never saved in plain text (only a salted PBKDF2-SHA256 verifier). Repeated
-                wrong tries trigger a short wait (up to 5 minutes). If you forget your PIN, connect to
-                the internet and sign in with Google to reset it. Clearing browser data removes the PIN
-                and local unsynced copies—your synced cloud records remain safe in your Google account.
-              </p>
-            </div>
-
-            {canManagePin ? (
-              <div className="flex flex-wrap items-center gap-2">
+              {pinEnabled && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setShowPinForm((prev) => !prev);
-                    setPinFeedback(null);
-                  }}
-                  className="cursor-pointer rounded-lg bg-[#196144] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#144d36]"
+                  disabled={savingPin}
+                  onClick={() => void handleTurnOffPin()}
+                  className="cursor-pointer rounded-lg border border-[#d4ddd8] bg-white px-3.5 py-2 text-xs font-medium text-[#3b4a44] hover:bg-[#f2f5f3] disabled:opacity-60"
                 >
-                  {pinEnabled ? 'Change PIN' : 'Set 4-digit PIN'}
+                  Turn off PIN
                 </button>
-                {pinEnabled && (
-                  <button
-                    type="button"
-                    disabled={savingPin}
-                    onClick={() => void handleTurnOffPin()}
-                    className="cursor-pointer rounded-lg border border-[#d4ddd8] bg-white px-3.5 py-2 text-xs font-medium text-[#3b4a44] hover:bg-[#f2f5f3] disabled:opacity-60"
-                  >
-                    Turn off PIN
-                  </button>
-                )}
-              </div>
-            ) : (
+              )}
+            </div>
+          ) : (
+            <div className="flex flex-col items-start gap-2 sm:items-end">
               <p className="rounded-lg border border-[#e7d6b1] bg-[#fffaf0] px-3 py-1.5 text-xs text-[#5c4311]">
-                Sign in with Google while online to set, change, or reset your PIN.
+                {!syncState.isOnline
+                  ? 'You are offline — connect to the internet to set, change, or reset your PIN.'
+                  : 'Sign in with Google to set, change, or reset your offline PIN.'}
               </p>
-            )}
+              {syncState.isOnline && (
+                <button
+                  type="button"
+                  onClick={onSignInGoogle}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#196144] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#144d36]"
+                >
+                  <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Sign in with Google</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {showPinForm && canManagePin && (
+          <form onSubmit={(e) => void handleSavePin(e)} className="mt-4 flex flex-wrap items-end gap-3 border-t border-[#eef2ef] pt-4">
+            <div>
+              <label htmlFor="new-offline-pin" className="block text-xs font-medium text-[#3b4a44]">
+                New 4-digit PIN
+              </label>
+              <input
+                id="new-offline-pin"
+                type="password"
+                inputMode="numeric"
+                autoComplete="new-password"
+                maxLength={4}
+                value={pinDraft}
+                onChange={(e) => setPinDraft(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                placeholder="••••"
+                className="mt-1 w-32 rounded-lg border border-[#d4ddd8] px-3 py-2 text-center font-mono text-sm tracking-[0.4em] text-[#111815] focus:border-[#196144] focus:outline-none"
+              />
+            </div>
+            <div>
+              <label htmlFor="confirm-offline-pin" className="block text-xs font-medium text-[#3b4a44]">
+                Confirm PIN
+              </label>
+              <input
+                id="confirm-offline-pin"
+                type="password"
+                inputMode="numeric"
+                autoComplete="new-password"
+                maxLength={4}
+                value={pinConfirm}
+                onChange={(e) => setPinConfirm(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                placeholder="••••"
+                className="mt-1 w-32 rounded-lg border border-[#d4ddd8] px-3 py-2 text-center font-mono text-sm tracking-[0.4em] text-[#111815] focus:border-[#196144] focus:outline-none"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={savingPin}
+              className="cursor-pointer rounded-lg bg-[#196144] px-4 py-2 text-xs font-semibold text-white hover:bg-[#144d36] disabled:opacity-60"
+            >
+              {savingPin ? 'Saving...' : 'Save PIN'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowPinForm(false);
+                setPinDraft('');
+                setPinConfirm('');
+                setPinFeedback(null);
+              }}
+              className="cursor-pointer rounded-lg border border-[#d4ddd8] bg-white px-3.5 py-2 text-xs font-medium text-[#3b4a44] hover:bg-[#f2f5f3]"
+            >
+              Cancel
+            </button>
+          </form>
+        )}
+
+        {pinFeedback && (
+          <p
+            role="status"
+            className={`mt-3 text-xs font-medium ${
+              pinFeedback.tone === 'ok' ? 'text-[#144d36]' : 'text-[#9f2719]'
+            }`}
+          >
+            {pinFeedback.text}
+          </p>
+        )}
+      </section>
+
+      {/* Admin Password Lock (Step 1 device lock) */}
+      <section className="rounded-xl border border-[#e3e8e5] bg-white p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="max-w-xl">
+            <div className="flex items-center gap-2 text-base font-semibold text-[#111815]">
+              <ShieldCheck className="h-4 w-4 text-[#196144]" aria-hidden="true" />
+              <span>Admin Password Lock</span>
+            </div>
+            <p className="mt-1 text-sm text-[#5d6c65]">
+              {hasAdminPassword
+                ? 'Active on this device. Every new browser session opens with Step 1: Admin Login before showing Google Sign-In or offline access options.'
+                : 'No Admin Password is set yet on this device. Set one to require Admin Login before access options appear.'}
+            </p>
+            <p className="mt-1.5 text-xs leading-relaxed text-[#64736c]">
+              This is an extra local device lock (stored only as a salted PBKDF2-SHA256 hash—never
+              plaintext or hardcoded). It is not a replacement for Firebase Google Sign-In or
+              Firestore Security Rules. Closing the browser tab or signing out clears the unlock
+              session so Admin Login appears again on reopen.
+            </p>
           </div>
 
-          {showPinForm && canManagePin && (
-            <form onSubmit={(e) => void handleSavePin(e)} className="mt-4 flex flex-wrap items-end gap-3 border-t border-[#eef2ef] pt-4">
+          {canManageAdminPassword ? (
+            <button
+              type="button"
+              onClick={() => {
+                setShowAdminForm((prev) => !prev);
+                setAdminFeedback(null);
+              }}
+              className="cursor-pointer rounded-lg bg-[#196144] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#144d36]"
+            >
+              {hasAdminPassword ? 'Change Admin Password' : 'Set Admin Password'}
+            </button>
+          ) : (
+            <div className="flex flex-col items-start gap-2 sm:items-end">
+              <p className="rounded-lg border border-[#e7d6b1] bg-[#fffaf0] px-3 py-1.5 text-xs text-[#5c4311]">
+                {!syncState.isOnline
+                  ? 'Connect online to change or reset the Admin Password.'
+                  : 'Verify online with the authorized Google account to change the Admin Password.'}
+              </p>
+              {syncState.isOnline && (
+                <button
+                  type="button"
+                  onClick={onSignInGoogle}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#196144] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#144d36]"
+                >
+                  <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Sign in with Google</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {showAdminForm && canManageAdminPassword && (
+          <form
+            onSubmit={(e) => void handleSaveAdminPassword(e)}
+            className="mt-4 space-y-3.5 border-t border-[#eef2ef] pt-4"
+          >
+            {adminRecoveredViaGoogle && (
+              <p className="rounded-lg border border-[#c9dfd4] bg-[#f1f7f4] px-3.5 py-2 text-xs text-[#144d36]">
+                Owner verified online with Google. Set a new Admin Password below to replace the
+                previous one.
+              </p>
+            )}
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              {hasAdminPassword && !adminResetViaGoogle && (
+                <div>
+                  <label
+                    htmlFor="current-admin-password"
+                    className="block text-xs font-medium text-[#3b4a44]"
+                  >
+                    Current Admin Password
+                  </label>
+                  <div className="relative mt-1">
+                    <input
+                      id="current-admin-password"
+                      type={adminShowCurrent ? 'text' : 'password'}
+                      autoComplete="current-password"
+                      value={adminCurrentDraft}
+                      onChange={(e) => setAdminCurrentDraft(e.target.value)}
+                      placeholder="Current password"
+                      className="w-full rounded-lg border border-[#d4ddd8] py-2 pl-3 pr-9 text-sm text-[#111815] focus:border-[#196144] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setAdminShowCurrent((prev) => !prev)}
+                      aria-label={adminShowCurrent ? 'Hide current password' : 'Show current password'}
+                      className="absolute inset-y-0 right-0 flex cursor-pointer items-center px-2.5 text-[#64736c] hover:text-[#111815]"
+                    >
+                      {adminShowCurrent ? (
+                        <EyeOff className="h-4 w-4" aria-hidden="true" />
+                      ) : (
+                        <Eye className="h-4 w-4" aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div>
-                <label htmlFor="new-offline-pin" className="block text-xs font-medium text-[#3b4a44]">
-                  New 4-digit PIN
+                <label
+                  htmlFor="new-admin-password"
+                  className="block text-xs font-medium text-[#3b4a44]"
+                >
+                  New Admin Password
                 </label>
-                <input
-                  id="new-offline-pin"
-                  type="password"
-                  inputMode="numeric"
-                  maxLength={4}
-                  value={pinDraft}
-                  onChange={(e) => setPinDraft(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                  placeholder="••••"
-                  className="mt-1 w-32 rounded-lg border border-[#d4ddd8] px-3 py-2 text-center font-mono text-sm tracking-[0.4em] text-[#111815] focus:border-[#196144] focus:outline-none"
-                />
+                <div className="relative mt-1">
+                  <input
+                    id="new-admin-password"
+                    type={adminShowNew ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={adminNewDraft}
+                    onChange={(e) => setAdminNewDraft(e.target.value)}
+                    placeholder={`At least ${ADMIN_PASSWORD_MIN_LENGTH} characters`}
+                    className="w-full rounded-lg border border-[#d4ddd8] py-2 pl-3 pr-9 text-sm text-[#111815] focus:border-[#196144] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setAdminShowNew((prev) => !prev)}
+                    aria-label={adminShowNew ? 'Hide new password' : 'Show new password'}
+                    className="absolute inset-y-0 right-0 flex cursor-pointer items-center px-2.5 text-[#64736c] hover:text-[#111815]"
+                  >
+                    {adminShowNew ? (
+                      <EyeOff className="h-4 w-4" aria-hidden="true" />
+                    ) : (
+                      <Eye className="h-4 w-4" aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
               </div>
+
               <div>
-                <label htmlFor="confirm-offline-pin" className="block text-xs font-medium text-[#3b4a44]">
-                  Confirm PIN
+                <label
+                  htmlFor="confirm-admin-password"
+                  className="block text-xs font-medium text-[#3b4a44]"
+                >
+                  Confirm New Password
                 </label>
-                <input
-                  id="confirm-offline-pin"
-                  type="password"
-                  inputMode="numeric"
-                  maxLength={4}
-                  value={pinConfirm}
-                  onChange={(e) => setPinConfirm(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                  placeholder="••••"
-                  className="mt-1 w-32 rounded-lg border border-[#d4ddd8] px-3 py-2 text-center font-mono text-sm tracking-[0.4em] text-[#111815] focus:border-[#196144] focus:outline-none"
-                />
+                <div className="relative mt-1">
+                  <input
+                    id="confirm-admin-password"
+                    type={adminShowConfirm ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={adminConfirmDraft}
+                    onChange={(e) => setAdminConfirmDraft(e.target.value)}
+                    placeholder="Re-enter password"
+                    className="w-full rounded-lg border border-[#d4ddd8] py-2 pl-3 pr-9 text-sm text-[#111815] focus:border-[#196144] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setAdminShowConfirm((prev) => !prev)}
+                    aria-label={adminShowConfirm ? 'Hide confirm password' : 'Show confirm password'}
+                    className="absolute inset-y-0 right-0 flex cursor-pointer items-center px-2.5 text-[#64736c] hover:text-[#111815]"
+                  >
+                    {adminShowConfirm ? (
+                      <EyeOff className="h-4 w-4" aria-hidden="true" />
+                    ) : (
+                      <Eye className="h-4 w-4" aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
               </div>
+            </div>
+
+            {hasAdminPassword && (
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[#4f5e58]">
+                <input
+                  type="checkbox"
+                  checked={adminResetViaGoogle}
+                  onChange={(e) => setAdminResetViaGoogle(e.target.checked)}
+                  className="h-4 w-4 accent-[#196144]"
+                />
+                <span>
+                  Forgot current password? Reset using my verified online Google owner session
+                </span>
+              </label>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="submit"
-                disabled={savingPin}
+                disabled={savingAdmin}
                 className="cursor-pointer rounded-lg bg-[#196144] px-4 py-2 text-xs font-semibold text-white hover:bg-[#144d36] disabled:opacity-60"
               >
-                {savingPin ? 'Saving...' : 'Save PIN'}
+                {savingAdmin ? 'Saving...' : 'Save Admin Password'}
               </button>
               <button
                 type="button"
                 onClick={() => {
-                  setShowPinForm(false);
-                  setPinDraft('');
-                  setPinConfirm('');
-                  setPinFeedback(null);
+                  setShowAdminForm(false);
+                  setAdminCurrentDraft('');
+                  setAdminNewDraft('');
+                  setAdminConfirmDraft('');
+                  setAdminFeedback(null);
                 }}
                 className="cursor-pointer rounded-lg border border-[#d4ddd8] bg-white px-3.5 py-2 text-xs font-medium text-[#3b4a44] hover:bg-[#f2f5f3]"
               >
                 Cancel
               </button>
-            </form>
-          )}
+            </div>
+          </form>
+        )}
 
-          {pinFeedback && (
-            <p
-              role="status"
-              className={`mt-3 text-xs font-medium ${
-                pinFeedback.tone === 'ok' ? 'text-[#144d36]' : 'text-[#9f2719]'
-              }`}
-            >
-              {pinFeedback.text}
-            </p>
-          )}
-        </section>
-      )}
+        {adminFeedback && (
+          <p
+            role="status"
+            className={`mt-3 text-xs font-medium ${
+              adminFeedback.tone === 'ok' ? 'text-[#144d36]' : 'text-[#9f2719]'
+            }`}
+          >
+            {adminFeedback.text}
+          </p>
+        )}
+      </section>
     </div>
   );
 };

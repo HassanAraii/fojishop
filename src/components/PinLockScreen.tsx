@@ -84,9 +84,12 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
           <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#edf4f0] text-[#196144]">
             <Lock className="h-5 w-5" aria-hidden="true" />
           </div>
-          <h1 className="mt-4 text-xl font-bold tracking-tight text-[#111815]">Enter offline PIN</h1>
+          <h1 className="mt-4 text-xl font-bold tracking-tight text-[#111815]">
+            Unlock Existing Account Offline
+          </h1>
           <p className="mt-1 text-sm text-[#5d6c65]">
-            Unlock saved records for <strong className="text-[#17211d]">{email}</strong> on this device.
+            Enter your 4-digit PIN to open saved records for{' '}
+            <strong className="text-[#17211d]">{email}</strong> on this device.
           </p>
 
           <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-4">

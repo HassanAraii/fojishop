@@ -32,40 +32,44 @@ import {
 } from '../lib/firebase';
 import {
   idbDeleteConflict,
+  idbDeletePendingItem,
   idbGetAuthMeta,
   idbLoadConflicts,
+  idbLoadPendingQueue,
   idbLoadSnapshot,
+  idbPutPendingItem,
   idbSaveConflict,
   idbSaveSnapshot,
   idbSetAuthMeta,
   requestPersistentStorage,
   type StorageHealth,
 } from '../lib/indexedDbStore';
-import { isMissingIndexError } from '../lib/firestoreQueries';
+import {
+  fetchCollectionCountsFromCloud,
+  isMissingIndexError,
+  type CloudCollectionCounts,
+} from '../lib/firestoreQueries';
 import {
   createDemoDataset,
-  getOfflineGuestKey,
   getUserMirrorKey,
 } from '../lib/localStore';
 import {
+  canUnlockOfflineWithPin,
   canUseOfflineSession,
   classifyAuthError,
   clearLastActiveOfflineUid,
-  createOfflinePasswordRecord,
   createOrUpdateOnlineOfflineProfile,
   createPinVerifier,
   getLastActiveOfflineUid,
-  loadOfflinePasswordRecord,
+  isAuthorizedOwnerEmail,
+  loadAllAuthorizedOfflineProfiles,
   loadOfflineProfile,
-  LOCAL_OFFLINE_WORKSPACE_UID,
   PIN_PBKDF2_ITERATIONS,
-  saveOfflinePasswordRecord,
   saveOfflineProfile,
   setLastActiveOfflineUid,
-  verifyOfflinePasswordWithLockout,
+  UNAUTHORIZED_OWNER_MESSAGE,
   verifyPinWithLockout,
   type AuthorizedOfflineProfile,
-  type LocalOfflinePasswordRecord,
 } from '../lib/offlineAuth';
 import type {
   BackupImportReport,
@@ -74,6 +78,8 @@ import type {
   KhataBackup,
   LedgerEntry,
   PartyType,
+  PendingSyncCollection,
+  PendingSyncItem,
   Supplier,
   SyncConflict,
   SyncState,
@@ -95,6 +101,14 @@ import {
   todayIsoDate,
 } from '../utils/khata';
 import { compareEntriesDesc } from '../utils/ledgerQueries';
+import {
+  buildPendingItemId,
+  computeSyncPhase,
+  mergePendingQueueItem,
+  overlayPendingOnRecords,
+  shouldReplaceLocalWithCloud,
+  sortPendingItemsForUpload,
+} from '../utils/syncQueue';
 import { useOnlineStatus } from './useOnlineStatus';
 
 const PAGE_SIZE = 500;
@@ -107,6 +121,10 @@ interface SyncCursorMeta {
   suppliersSyncMs: number;
   entriesSyncMs: number;
   trashSyncMs: number;
+  lastDownloadAt?: string | null;
+  lastUploadAt?: string | null;
+  initialDownloadComplete?: boolean;
+  cloudCounts?: CloudCollectionCounts;
 }
 
 function getSyncCursorKey(uid: string): string {
@@ -280,14 +298,27 @@ async function fetchAllDocsByCursor<T extends { id: string; updatedAt?: unknown 
   uid: string;
   mapDoc: (id: string, data: DocumentData, uid: string) => T;
   isCancelled: () => boolean;
-}): Promise<{ items: T[]; maxUpdatedMs: number; readsUsed: number }> {
-  const { path, uid, mapDoc, isCancelled } = params;
+  onProgress?: (fetchedCount: number) => void;
+}): Promise<{
+  items: T[];
+  maxUpdatedMs: number;
+  readsUsed: number;
+  anyFromCache: boolean;
+  complete: boolean;
+}> {
+  const { path, uid, mapDoc, isCancelled, onProgress } = params;
   const merged = new Map<string, T>();
   let afterDocId: string | null = null;
   let maxUpdatedMs = 0;
   let readsUsed = 0;
+  let anyFromCache = false;
+  let complete = true;
 
-  while (!isCancelled()) {
+  while (true) {
+    if (isCancelled()) {
+      complete = false;
+      break;
+    }
     const constraints: QueryConstraint[] = [
       where('ownerId', '==', uid),
       orderBy(documentId()),
@@ -298,6 +329,9 @@ async function fetchAllDocsByCursor<T extends { id: string; updatedAt?: unknown 
     constraints.push(limit(PAGE_SIZE));
 
     const snap = await getDocs(query(collection(db, path), ...constraints));
+    if (snap.metadata.fromCache) {
+      anyFromCache = true;
+    }
     readsUsed += Math.max(1, snap.size);
     for (const d of snap.docs) {
       const data = d.data();
@@ -306,12 +340,13 @@ async function fetchAllDocsByCursor<T extends { id: string; updatedAt?: unknown 
       const ms = extractTimestampMs(data.updatedAt);
       if (ms > maxUpdatedMs) maxUpdatedMs = ms;
     }
+    onProgress?.(merged.size);
 
     if (snap.docs.length < PAGE_SIZE) break;
     afterDocId = snap.docs[snap.docs.length - 1].id;
   }
 
-  return { items: Array.from(merged.values()), maxUpdatedMs, readsUsed };
+  return { items: Array.from(merged.values()), maxUpdatedMs, readsUsed, anyFromCache, complete };
 }
 
 /**
@@ -430,9 +465,6 @@ export function useKhataStore() {
   const [user, setUser] = useState<User | null>(null);
   const [offlineProfile, setOfflineProfile] = useState<AuthorizedOfflineProfile | null>(null);
   const [offlineSessionActive, setOfflineSessionActive] = useState(false);
-  const [offlinePasswordRecord, setOfflinePasswordRecord] =
-    useState<LocalOfflinePasswordRecord | null>(null);
-  const [localOfflineUnlocked, setLocalOfflineUnlocked] = useState(false);
   const [pinUnlockedUid, setPinUnlockedUid] = useState<string | null>(null);
   const [reauthRequired, setReauthRequired] = useState(false);
   const [signedOutOfflineNotice, setSignedOutOfflineNotice] = useState(false);
@@ -466,11 +498,22 @@ export function useKhataStore() {
     trash: false,
   });
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [lastDownloadAt, setLastDownloadAt] = useState<string | null>(null);
+  const [lastUploadAt, setLastUploadAt] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
   const [pendingLocalCount, setPendingLocalCount] = useState(0);
+  const [pendingQueue, setPendingQueue] = useState<PendingSyncItem[]>([]);
+  const [confirmedCloudSync, setConfirmedCloudSync] = useState(false);
+  const [cloudCounts, setCloudCounts] = useState<CloudCollectionCounts>({
+    customers: null,
+    suppliers: null,
+    entries: null,
+  });
   const [syncEpoch, setSyncEpoch] = useState(0);
   const [lastSyncMode, setLastSyncMode] = useState<'delta' | 'full' | 'cache' | null>(null);
+  const [initialDownloadComplete, setInitialDownloadComplete] = useState(false);
+  const [downloadProgressLabel, setDownloadProgressLabel] = useState<string | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
   const profileExistsRef = useRef(false);
@@ -479,33 +522,37 @@ export function useKhataStore() {
   const explicitSignOutRef = useRef(false);
   const forceFullSyncRef = useRef(false);
   const mirrorSaveTimerRef = useRef<number | null>(null);
+  const pendingQueueRef = useRef<PendingSyncItem[]>([]);
+  const flushInFlightRef = useRef(false);
+  const prevOnlineRef = useRef<boolean>(isOnline);
+  const latestMirrorRef = useRef<{
+    uid: string;
+    shopName: string;
+    ownerPhone: string;
+    customers: Customer[];
+    suppliers: Supplier[];
+    entries: LedgerEntry[];
+    expenses: Expense[];
+    trash: TrashItem[];
+    hasUnsynced: boolean;
+  } | null>(null);
 
-  const getSnapshotKeyForUid = useCallback((uid: string) => {
-    return uid === LOCAL_OFFLINE_WORKSPACE_UID ? getOfflineGuestKey() : getUserMirrorKey(uid);
-  }, []);
+  const getSnapshotKeyForUid = useCallback((uid: string) => getUserMirrorKey(uid), []);
 
-  const isLocalPasswordOffline = Boolean(!user && localOfflineUnlocked);
+  // ONE Google account UID, ONE shop register (both online and offline)
+  const canOpenOfflineProfile =
+    canUseOfflineSession(offlineProfile) || canUnlockOfflineWithPin(offlineProfile);
   const activeUid =
-    user?.uid ??
-    (localOfflineUnlocked
-      ? LOCAL_OFFLINE_WORKSPACE_UID
-      : offlineSessionActive && canUseOfflineSession(offlineProfile)
-        ? offlineProfile.uid
-        : null);
+    user?.uid ?? (offlineSessionActive && canOpenOfflineProfile && offlineProfile ? offlineProfile.uid : null);
   const activeEmail =
     user?.email ??
-    (localOfflineUnlocked
-      ? 'Offline local (password protected)'
-      : offlineSessionActive && canUseOfflineSession(offlineProfile)
-        ? offlineProfile.email
-        : null);
-  const activeOfflineAuthorized = canUseOfflineSession(offlineProfile) ? offlineProfile : null;
+    (offlineSessionActive && canOpenOfflineProfile && offlineProfile ? offlineProfile.email : null);
+  const activeOfflineAuthorized = canOpenOfflineProfile && offlineProfile ? offlineProfile : null;
 
-  // Require PIN lock ONLY for authorized Google offline sessions with PIN enabled (not standalone password mode)
+  // Enforce the Google account's offline PIN whenever offline or reopening via offline unlock
   const pinLocked = Boolean(
     activeUid &&
-      activeUid !== LOCAL_OFFLINE_WORKSPACE_UID &&
-      !isOnline &&
+      (!isOnline || offlineSessionActive) &&
       offlineProfile &&
       offlineProfile.uid === activeUid &&
       offlineProfile.pinEnabled &&
@@ -529,8 +576,18 @@ export function useKhataStore() {
     setConflicts([]);
     setDataReady(false);
     setLastSyncedAt(null);
+    setLastDownloadAt(null);
+    setLastUploadAt(null);
     setSyncError(null);
     setPendingLocalCount(0);
+    setPendingQueue([]);
+    pendingQueueRef.current = [];
+    setConfirmedCloudSync(false);
+    setCloudCounts({ customers: null, suppliers: null, entries: null });
+    setInitialDownloadComplete(false);
+    setDownloadProgressLabel(null);
+    latestMirrorRef.current = null;
+    skipMirrorSaveForUidRef.current = null;
     setPendingFlags({
       profile: false,
       customers: false,
@@ -549,11 +606,10 @@ export function useKhataStore() {
     profileExistsRef.current = false;
   }, []);
 
-  // Startup connection check (no-op) + persistent storage request + load offline password state
+  // Startup connection check (no-op) + persistent storage request
   useEffect(() => {
     void testConnection();
     void requestPersistentStorage().then((health) => setStorageHealth(health));
-    void loadOfflinePasswordRecord().then((rec) => setOfflinePasswordRecord(rec));
   }, []);
 
   // Track Firebase Auth state & enforce verified email + authorized offline profile rules
@@ -574,6 +630,19 @@ export function useKhataStore() {
             setAuthError(
               'Your Google email address is not verified. Verify your email with Google before signing in.'
             );
+            setAuthReady(true);
+            return;
+          }
+
+          // Single-owner restriction: reject any other Google account without creating a workspace
+          if (!isAuthorizedOwnerEmail(currentUser.email)) {
+            await signOut(auth).catch(() => {});
+            if (!active) return;
+            setUser(null);
+            setOfflineSessionActive(false);
+            setPinUnlockedUid(null);
+            setReauthRequired(false);
+            setAuthError(UNAUTHORIZED_OWNER_MESSAGE);
             setAuthReady(true);
             return;
           }
@@ -601,12 +670,20 @@ export function useKhataStore() {
           return;
         }
 
-        // No live Firebase user — check if a previously authenticated & non-logged-out account exists on this device
+        // No live Firebase user — check if a previously verified account exists on this device
         setUser(null);
         const lastUid = await getLastActiveOfflineUid();
-        const storedProfile = lastUid ? await loadOfflineProfile(lastUid) : null;
+        let storedProfile = lastUid ? await loadOfflineProfile(lastUid) : null;
+        if (!storedProfile) {
+          const allProfiles = await loadAllAuthorizedOfflineProfiles();
+          storedProfile =
+            allProfiles.find((p) => canUseOfflineSession(p) || canUnlockOfflineWithPin(p)) ??
+            allProfiles[0] ??
+            null;
+        }
         if (!active) return;
 
+        const wasLoggedOut = Boolean(storedProfile?.loggedOutAt);
         if (canUseOfflineSession(storedProfile) && !explicitSignOutRef.current) {
           setOfflineProfile(storedProfile);
           if (!navigator.onLine) {
@@ -615,10 +692,20 @@ export function useKhataStore() {
             setOfflineSessionActive(false);
           }
           setSignedOutOfflineNotice(false);
+        } else if (canUnlockOfflineWithPin(storedProfile)) {
+          // Even after explicit sign-out, allow the owner to unlock offline using their 4-digit PIN
+          setOfflineProfile(storedProfile);
+          if (!navigator.onLine && !explicitSignOutRef.current) {
+            setOfflineSessionActive(true);
+            setPinUnlockedUid(null);
+          } else {
+            setOfflineSessionActive(false);
+          }
+          setSignedOutOfflineNotice(false);
         } else {
           setOfflineProfile(storedProfile);
           setOfflineSessionActive(false);
-          setSignedOutOfflineNotice(Boolean(storedProfile && storedProfile.loggedOutAt));
+          setSignedOutOfflineNotice(wasLoggedOut);
         }
         setAuthReady(true);
       })();
@@ -650,45 +737,58 @@ export function useKhataStore() {
     };
   }, [activeUid, resetInMemoryState]);
 
-  // Keep count of pending offline changes for the ACTIVE workspace only
+  // Keep count of pending offline changes for the ACTIVE Google account using the durable pending_sync queue
   const refreshAccountPendingCount = useCallback(async (uid: string | null) => {
     if (!uid) {
       setPendingLocalCount(0);
       return 0;
     }
-    const snap = await idbLoadSnapshot(getSnapshotKeyForUid(uid));
-    if (!snap.hasUnsyncedLocalData) {
-      setPendingLocalCount(0);
-      return 0;
-    }
-    const count =
-      snap.customers.length + snap.suppliers.length + snap.entries.length + snap.expenses.length;
-    setPendingLocalCount(count);
-    return count;
-  }, [getSnapshotKeyForUid]);
+    const queue = await idbLoadPendingQueue(uid);
+    pendingQueueRef.current = queue;
+    setPendingQueue(queue);
+    setPendingLocalCount(queue.length);
+    return queue.length;
+  }, []);
 
-  // Load offline snapshot from IndexedDB when in password-protected local mode OR authorized offline Google session
+  // Hydrate offline Google account snapshot + pending_sync queue + last-known sync cursor/counts
   useEffect(() => {
-    if (!authReady || user || (!offlineSessionActive && !localOfflineUnlocked) || !activeUid) return;
+    if (!authReady || user || !offlineSessionActive || !activeUid) return;
     const uid = activeUid;
     let cancelled = false;
-    void idbLoadSnapshot(getSnapshotKeyForUid(uid)).then((snap) => {
+    void Promise.all([
+      idbLoadSnapshot(getSnapshotKeyForUid(uid)),
+      idbLoadPendingQueue(uid),
+      idbGetAuthMeta<SyncCursorMeta>(getSyncCursorKey(uid)),
+    ]).then(([snap, queuedItems, storedCursor]) => {
       if (cancelled) return;
+      pendingQueueRef.current = queuedItems;
+      setPendingQueue(queuedItems);
+      setPendingLocalCount(queuedItems.length);
       setShopName(snap.shopName);
       setOwnerPhone(snap.ownerPhone);
-      setCustomers(sortByNameAsc(snap.customers));
-      setSuppliers(sortByNameAsc(snap.suppliers));
-      setEntries(sortByDateDesc(dedupeEntries(snap.entries)));
+      setCustomers(sortByNameAsc(overlayPendingOnRecords(snap.customers, queuedItems, 'customers', toPlainCustomer)));
+      setSuppliers(sortByNameAsc(overlayPendingOnRecords(snap.suppliers, queuedItems, 'suppliers', toPlainSupplier)));
+      setEntries(
+        dedupeEntries(
+          overlayPendingOnRecords(snap.entries, queuedItems, 'entries', toPlainEntry)
+        ).sort(compareEntriesDesc)
+      );
       setExpenses(sortByDateDesc(snap.expenses));
-      setTrash(sortByDateDesc(snap.trash || []));
-      setDataReady(true);
+      setTrash(sortByDateDesc(overlayPendingOnRecords(snap.trash || [], queuedItems, 'trash', toPlainTrashItem)));
       setLastSyncedAt(snap.savedAt);
-      void refreshAccountPendingCount(uid);
+      setLastDownloadAt(storedCursor?.lastDownloadAt ?? null);
+      setLastUploadAt(storedCursor?.lastUploadAt ?? null);
+      setInitialDownloadComplete(Boolean(storedCursor?.initialDownloadComplete));
+      if (storedCursor?.cloudCounts) {
+        setCloudCounts(storedCursor.cloudCounts);
+      }
+      setLastSyncMode('cache');
+      setDataReady(true);
     });
     return () => {
       cancelled = true;
     };
-  }, [authReady, user, offlineSessionActive, localOfflineUnlocked, activeUid, getSnapshotKeyForUid, refreshAccountPendingCount]);
+  }, [authReady, user, offlineSessionActive, activeUid, getSnapshotKeyForUid]);
 
   // Persist offline mode changes into that SPECIFIC workspace's IndexedDB mirror
   const saveOfflineAccountState = useCallback(
@@ -722,13 +822,14 @@ export function useKhataStore() {
     [activeUid, shopName, ownerPhone, customers, suppliers, entries, expenses, trash, getSnapshotKeyForUid, refreshAccountPendingCount]
   );
 
-  // Cloud mode: mirror dataset into this account's IndexedDB mirror (debounced to avoid thrashing
-  // IndexedDB when 50,000+ entries are loaded) without clobbering unsynced offline edits.
+  // Cloud mode: mirror dataset into this account's IndexedDB mirror immediately for typical
+  // datasets (short 250ms coalesce only when >5,000 entries) AND flush on pagehide /
+  // visibilitychange / unmount so newly added or downloaded customers are NEVER dropped.
   useEffect(() => {
     if (!user || !dataReady) return;
-    if (skipMirrorSaveForUidRef.current === user.uid) return;
     const uid = user.uid;
     const anyPending =
+      pendingQueueRef.current.length > 0 ||
       pendingFlags.profile ||
       pendingFlags.customers ||
       pendingFlags.suppliers ||
@@ -736,35 +837,60 @@ export function useKhataStore() {
       pendingFlags.expenses ||
       pendingFlags.trash;
 
-    if (mirrorSaveTimerRef.current) {
-      window.clearTimeout(mirrorSaveTimerRef.current);
-    }
+    latestMirrorRef.current = {
+      uid,
+      shopName,
+      ownerPhone,
+      customers,
+      suppliers,
+      entries,
+      expenses,
+      trash,
+      hasUnsynced: anyPending,
+    };
 
-    const flushSnapshot = () => {
-      if (skipMirrorSaveForUidRef.current === uid) return;
+    const flushSnapshotNow = () => {
+      const payload = latestMirrorRef.current;
+      if (!payload || payload.uid !== uid) return;
       void idbSaveSnapshot(getUserMirrorKey(uid), {
-        shopName,
-        ownerPhone,
-        customers,
-        suppliers,
-        entries,
-        expenses,
-        trash,
+        shopName: payload.shopName,
+        ownerPhone: payload.ownerPhone,
+        customers: payload.customers,
+        suppliers: payload.suppliers,
+        entries: payload.entries,
+        expenses: payload.expenses,
+        trash: payload.trash,
         savedAt: new Date().toISOString(),
-        hasUnsyncedLocalData: anyPending,
+        hasUnsyncedLocalData: payload.hasUnsynced,
       });
     };
 
-    mirrorSaveTimerRef.current = window.setTimeout(flushSnapshot, 1500);
-    const onPageHide = () => flushSnapshot();
+    if (mirrorSaveTimerRef.current) {
+      window.clearTimeout(mirrorSaveTimerRef.current);
+      mirrorSaveTimerRef.current = null;
+    }
+
+    if (entries.length <= 5000) {
+      flushSnapshotNow();
+    } else {
+      mirrorSaveTimerRef.current = window.setTimeout(flushSnapshotNow, 250);
+    }
+
+    const onPageHide = () => flushSnapshotNow();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') flushSnapshotNow();
+    };
     window.addEventListener('pagehide', onPageHide);
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
       window.removeEventListener('pagehide', onPageHide);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       if (mirrorSaveTimerRef.current) {
         window.clearTimeout(mirrorSaveTimerRef.current);
         mirrorSaveTimerRef.current = null;
       }
+      flushSnapshotNow();
     };
   }, [
     user,
@@ -777,6 +903,7 @@ export function useKhataStore() {
     expenses,
     trash,
     pendingFlags,
+    pendingQueue,
   ]);
 
   // Cloud mode: hydrate from durable IndexedDB mirror first, then run incremental updatedAt
@@ -853,32 +980,60 @@ export function useKhataStore() {
       const isForceFull = forceFullSyncRef.current;
       forceFullSyncRef.current = false;
 
-      // 1. Hydrate immediately from IndexedDB (0 Firestore reads)
-      const [mirror, storedCursor] = await Promise.all([
+      // 1. Hydrate immediately from IndexedDB + load durable pending queue (0 Firestore reads)
+      const [mirror, storedCursor, queuedItems] = await Promise.all([
         idbLoadSnapshot(getUserMirrorKey(uid)),
         idbGetAuthMeta<SyncCursorMeta>(getSyncCursorKey(uid)),
+        idbLoadPendingQueue(uid),
       ]);
       if (cancelled) return;
 
-      if (mirror.hasUnsyncedLocalData) {
-        skipMirrorSaveForUidRef.current = uid;
-      }
+      pendingQueueRef.current = queuedItems;
+      setPendingQueue(queuedItems);
+      setPendingLocalCount(queuedItems.length);
+      if (storedCursor?.lastDownloadAt) setLastDownloadAt(storedCursor.lastDownloadAt);
+      if (storedCursor?.lastUploadAt) setLastUploadAt(storedCursor.lastUploadAt);
+      setInitialDownloadComplete(Boolean(storedCursor?.initialDownloadComplete));
+      if (storedCursor?.cloudCounts) setCloudCounts(storedCursor.cloudCounts);
+
+      const overlayAll = (
+        cList: Customer[],
+        sList: Supplier[],
+        eList: LedgerEntry[],
+        tList: TrashItem[],
+        queue: PendingSyncItem[]
+      ) => ({
+        customers: sortByNameAsc(overlayPendingOnRecords(cList, queue, 'customers', toPlainCustomer)),
+        suppliers: sortByNameAsc(overlayPendingOnRecords(sList, queue, 'suppliers', toPlainSupplier)),
+        entries: dedupeEntries(
+          overlayPendingOnRecords(eList, queue, 'entries', toPlainEntry)
+        ).sort(compareEntriesDesc),
+        trash: sortByDateDesc(overlayPendingOnRecords(tList, queue, 'trash', toPlainTrashItem)),
+      });
+
+      const localOverlaid = overlayAll(
+        mirror.customers,
+        mirror.suppliers,
+        mirror.entries,
+        mirror.trash || [],
+        queuedItems
+      );
 
       const hasLocalMirrorData =
-        mirror.customers.length > 0 ||
-        mirror.suppliers.length > 0 ||
-        mirror.entries.length > 0 ||
+        localOverlaid.customers.length > 0 ||
+        localOverlaid.suppliers.length > 0 ||
+        localOverlaid.entries.length > 0 ||
         mirror.expenses.length > 0 ||
-        (mirror.trash?.length || 0) > 0;
+        localOverlaid.trash.length > 0;
 
       if (hasLocalMirrorData) {
         setShopName(mirror.shopName);
         setOwnerPhone(mirror.ownerPhone);
-        setCustomers(sortByNameAsc(mirror.customers));
-        setSuppliers(sortByNameAsc(mirror.suppliers));
-        setEntries([...dedupeEntries(mirror.entries)].sort(compareEntriesDesc));
+        setCustomers(localOverlaid.customers);
+        setSuppliers(localOverlaid.suppliers);
+        setEntries(localOverlaid.entries);
         setExpenses(sortByDateDesc(mirror.expenses));
-        setTrash(sortByDateDesc(mirror.trash || []));
+        setTrash(localOverlaid.trash);
         setLastSyncedAt(mirror.savedAt);
         setLastSyncMode('cache');
         setDataReady(true);
@@ -886,6 +1041,7 @@ export function useKhataStore() {
       void refreshAccountPendingCount(uid);
 
       if (!navigator.onLine) {
+        setConfirmedCloudSync(false);
         setDataReady(true);
         return;
       }
@@ -905,11 +1061,18 @@ export function useKhataStore() {
         suppliersSyncMs: storedCursor?.suppliersSyncMs || 0,
         entriesSyncMs: storedCursor?.entriesSyncMs || 0,
         trashSyncMs: storedCursor?.trashSyncMs || 0,
+        lastDownloadAt: storedCursor?.lastDownloadAt ?? null,
+        lastUploadAt: storedCursor?.lastUploadAt ?? null,
+        initialDownloadComplete: storedCursor?.initialDownloadComplete ?? false,
+        cloudCounts: storedCursor?.cloudCounts,
       };
       let usedFullFallback = false;
       let missingIndexWarned = false;
+      let anyCollectionFromCache = false;
+      let allCollectionsComplete = true;
 
       setIsSyncing(true);
+      setDownloadProgressLabel('Syncing customers, suppliers, and history...');
       try {
         const custPath = `users/${uid}/customers`;
         const suppPath = `users/${uid}/suppliers`;
@@ -917,18 +1080,30 @@ export function useKhataStore() {
         const trashPath = `users/${uid}/trash`;
 
         const syncOne = async <T extends { id: string; updatedAt?: unknown }>(
+          label: string,
           path: string,
           sinceMs: number,
           mapDoc: (id: string, data: DocumentData, uid: string) => T
-        ): Promise<{ items: T[]; maxUpdatedMs: number; wasFull: boolean }> => {
+        ): Promise<{
+          items: T[];
+          maxUpdatedMs: number;
+          wasFull: boolean;
+          anyFromCache: boolean;
+          complete: boolean;
+        }> => {
           if (canUseDelta && sinceMs > 0) {
             try {
               const delta = await fetchDeltaDocsSince({ path, uid, sinceMs, mapDoc });
-              return { items: delta.items, maxUpdatedMs: delta.maxUpdatedMs, wasFull: false };
+              return {
+                items: delta.items,
+                maxUpdatedMs: delta.maxUpdatedMs,
+                wasFull: false,
+                anyFromCache: false,
+                complete: true,
+              };
             } catch (err) {
               if (isMissingIndexError(err)) {
                 missingIndexWarned = true;
-                // Safe fallback so the app keeps working until the owner creates the index
               } else {
                 throw err;
               }
@@ -939,74 +1114,171 @@ export function useKhataStore() {
             uid,
             mapDoc,
             isCancelled: () => cancelled,
+            onProgress: (count) => {
+              if (!cancelled && count > 0) {
+                setDownloadProgressLabel(`Downloading ${label} (${count.toLocaleString('en-PK')} saved locally)...`);
+              }
+            },
           });
           usedFullFallback = true;
+          if (full.anyFromCache) anyCollectionFromCache = true;
+          if (!full.complete) allCollectionsComplete = false;
           return {
             items: full.items,
             maxUpdatedMs: full.maxUpdatedMs || syncStartMs,
             wasFull: true,
+            anyFromCache: full.anyFromCache,
+            complete: full.complete,
           };
         };
 
-        const [custRes, suppRes, entRes, trashRes] = await Promise.all([
-          syncOne(custPath, nextCursor.customersSyncMs, toPlainCustomer),
-          syncOne(suppPath, nextCursor.suppliersSyncMs, toPlainSupplier),
-          syncOne(entPath, nextCursor.entriesSyncMs, toPlainEntry),
-          syncOne(trashPath, nextCursor.trashSyncMs, toPlainTrashItem),
+        const [custRes, suppRes, entRes, trashRes, serverCounts] = await Promise.all([
+          syncOne('customers', custPath, nextCursor.customersSyncMs, toPlainCustomer),
+          syncOne('suppliers', suppPath, nextCursor.suppliersSyncMs, toPlainSupplier),
+          syncOne('entries', entPath, nextCursor.entriesSyncMs, toPlainEntry),
+          syncOne('trash', trashPath, nextCursor.trashSyncMs, toPlainTrashItem),
+          fetchCollectionCountsFromCloud(uid),
         ]);
         if (cancelled) return;
 
-        setCustomers((prev) =>
-          custRes.wasFull
-            ? sortByNameAsc(custRes.items)
-            : custRes.items.length > 0
-              ? sortByNameAsc(mergeUniqueById(prev, custRes.items))
-              : prev
-        );
-        setSuppliers((prev) =>
-          suppRes.wasFull
-            ? sortByNameAsc(suppRes.items)
-            : suppRes.items.length > 0
-              ? sortByNameAsc(mergeUniqueById(prev, suppRes.items))
-              : prev
-        );
-        setEntries((prev) =>
-          entRes.wasFull
-            ? dedupeEntries(entRes.items).sort(compareEntriesDesc)
-            : entRes.items.length > 0
-              ? dedupeEntries(mergeUniqueById(prev, entRes.items)).sort(compareEntriesDesc)
-              : prev
-        );
-        setTrash((prev) =>
-          trashRes.wasFull
-            ? sortByDateDesc(trashRes.items)
-            : trashRes.items.length > 0
-              ? sortByDateDesc(mergeUniqueById(prev, trashRes.items))
-              : prev
+        setCloudCounts(serverCounts);
+        nextCursor.cloudCounts = serverCounts;
+        const latestQueue = pendingQueueRef.current;
+
+        // Safe merge: NEVER wipe valid local IndexedDB records with an empty/cache-only response!
+        const nextCustomersBase = shouldReplaceLocalWithCloud({
+          wasFull: custRes.wasFull,
+          anyFromCache: custRes.anyFromCache,
+          cloudCount: custRes.items.length,
+          localCount: localOverlaid.customers.length,
+        })
+          ? custRes.items
+          : mergeUniqueById(localOverlaid.customers, custRes.items);
+
+        const nextSuppliersBase = shouldReplaceLocalWithCloud({
+          wasFull: suppRes.wasFull,
+          anyFromCache: suppRes.anyFromCache,
+          cloudCount: suppRes.items.length,
+          localCount: localOverlaid.suppliers.length,
+        })
+          ? suppRes.items
+          : mergeUniqueById(localOverlaid.suppliers, suppRes.items);
+
+        const nextEntriesBase = shouldReplaceLocalWithCloud({
+          wasFull: entRes.wasFull,
+          anyFromCache: entRes.anyFromCache,
+          cloudCount: entRes.items.length,
+          localCount: localOverlaid.entries.length,
+        })
+          ? entRes.items
+          : mergeUniqueById(localOverlaid.entries, entRes.items);
+
+        const nextTrashBase = shouldReplaceLocalWithCloud({
+          wasFull: trashRes.wasFull,
+          anyFromCache: trashRes.anyFromCache,
+          cloudCount: trashRes.items.length,
+          localCount: localOverlaid.trash.length,
+        })
+          ? trashRes.items
+          : mergeUniqueById(localOverlaid.trash, trashRes.items);
+
+        // Apply pending local edits/creates/deletes on top of downloaded cloud records
+        const finalMerged = overlayAll(
+          nextCustomersBase,
+          nextSuppliersBase,
+          nextEntriesBase,
+          nextTrashBase,
+          latestQueue
         );
 
-        // If delta trash items arrived from another device, remove those IDs locally too
+        // If delta trash items arrived from another device, remove those IDs unless locally re-queued
+        const pendingCustIds = new Set(
+          latestQueue.filter((q) => q.collection === 'customers').map((q) => q.recordId)
+        );
+        const pendingSuppIds = new Set(
+          latestQueue.filter((q) => q.collection === 'suppliers').map((q) => q.recordId)
+        );
+        const pendingEntIds = new Set(
+          latestQueue.filter((q) => q.collection === 'entries').map((q) => q.recordId)
+        );
+
         if (!trashRes.wasFull && trashRes.items.length > 0) {
-          applyTrashDeletions(trashRes.items);
+          const trashedC = new Set<string>();
+          const trashedS = new Set<string>();
+          const trashedE = new Set<string>();
+          for (const t of trashRes.items) {
+            if (t.itemType === 'customer' && t.itemId && !pendingCustIds.has(t.itemId)) trashedC.add(t.itemId);
+            else if (t.itemType === 'supplier' && t.itemId && !pendingSuppIds.has(t.itemId)) trashedS.add(t.itemId);
+            else if (t.itemType === 'entry' && t.itemId && !pendingEntIds.has(t.itemId)) trashedE.add(t.itemId);
+          }
+          if (trashedC.size > 0) {
+            finalMerged.customers = finalMerged.customers.filter((c) => !trashedC.has(c.id));
+            finalMerged.entries = finalMerged.entries.filter(
+              (e) => !(e.partyType === 'customer' && trashedC.has(e.partyId))
+            );
+          }
+          if (trashedS.size > 0) {
+            finalMerged.suppliers = finalMerged.suppliers.filter((s) => !trashedS.has(s.id));
+            finalMerged.entries = finalMerged.entries.filter(
+              (e) => !(e.partyType === 'supplier' && trashedS.has(e.partyId))
+            );
+          }
+          if (trashedE.size > 0) {
+            finalMerged.entries = finalMerged.entries.filter((e) => !trashedE.has(e.id));
+          }
         }
 
-        nextCursor.customersSyncMs = Math.max(custRes.maxUpdatedMs, syncStartMs);
-        nextCursor.suppliersSyncMs = Math.max(suppRes.maxUpdatedMs, syncStartMs);
-        nextCursor.entriesSyncMs = Math.max(entRes.maxUpdatedMs, syncStartMs);
-        nextCursor.trashSyncMs = Math.max(trashRes.maxUpdatedMs, syncStartMs);
+        setCustomers(finalMerged.customers);
+        setSuppliers(finalMerged.suppliers);
+        setEntries(finalMerged.entries);
+        setTrash(finalMerged.trash);
 
-        await idbSetAuthMeta(getSyncCursorKey(uid), nextCursor);
+        const nowIso = new Date().toISOString();
+
+        // Persist downloaded cloud records IMMEDIATELY to IndexedDB before proceeding
+        await idbSaveSnapshot(getUserMirrorKey(uid), {
+          shopName: latestMirrorRef.current?.shopName ?? mirror.shopName,
+          ownerPhone: latestMirrorRef.current?.ownerPhone ?? mirror.ownerPhone,
+          customers: finalMerged.customers,
+          suppliers: finalMerged.suppliers,
+          entries: finalMerged.entries,
+          expenses: mirror.expenses,
+          trash: finalMerged.trash,
+          savedAt: nowIso,
+          hasUnsyncedLocalData: latestQueue.length > 0,
+        });
         if (cancelled) return;
 
-        setLastSyncMode(usedFullFallback ? 'full' : 'delta');
+        // Only advance delta sync cursors & mark initial download complete on a FULL genuine server response
+        if (!anyCollectionFromCache && allCollectionsComplete) {
+          nextCursor.customersSyncMs = Math.max(custRes.maxUpdatedMs, syncStartMs);
+          nextCursor.suppliersSyncMs = Math.max(suppRes.maxUpdatedMs, syncStartMs);
+          nextCursor.entriesSyncMs = Math.max(entRes.maxUpdatedMs, syncStartMs);
+          nextCursor.trashSyncMs = Math.max(trashRes.maxUpdatedMs, syncStartMs);
+          nextCursor.lastDownloadAt = nowIso;
+          nextCursor.initialDownloadComplete = true;
+          await idbSetAuthMeta(getSyncCursorKey(uid), nextCursor);
+          setLastDownloadAt(nowIso);
+          setInitialDownloadComplete(true);
+          setConfirmedCloudSync(latestQueue.length === 0);
+        } else {
+          await idbSetAuthMeta(getSyncCursorKey(uid), nextCursor);
+          setConfirmedCloudSync(false);
+        }
+        setDownloadProgressLabel(null);
+        if (cancelled) return;
+
+        setLastSyncMode(anyCollectionFromCache ? 'cache' : usedFullFallback ? 'full' : 'delta');
         setCacheFlags({
-          customers: false,
-          suppliers: false,
-          entries: false,
+          customers: custRes.anyFromCache,
+          suppliers: suppRes.anyFromCache,
+          entries: entRes.anyFromCache,
           expenses: false,
-          trash: false,
+          trash: trashRes.anyFromCache,
         });
-        setLastSyncedAt(new Date().toISOString());
+        if (!anyCollectionFromCache) {
+          setLastSyncedAt(nowIso);
+        }
         setDataReady(true);
 
         if (missingIndexWarned) {
@@ -1021,7 +1293,7 @@ export function useKhataStore() {
           key: 'customers' | 'suppliers' | 'entries' | 'trash',
           mapDoc: (id: string, data: DocumentData, uid: string) => T,
           onItems: (items: T[]) => void,
-          cursorField: keyof SyncCursorMeta
+          cursorField: keyof Pick<SyncCursorMeta, 'customersSyncMs' | 'suppliersSyncMs' | 'entriesSyncMs' | 'trashSyncMs'>
         ) => {
           unsubs.push(
             subscribeLiveDelta({
@@ -1033,18 +1305,24 @@ export function useKhataStore() {
                 if (cancelled) return;
                 onItems(items);
                 nextCursor[cursorField] = Math.max(nextCursor[cursorField], maxMs);
+                const updatedIso = new Date().toISOString();
+                nextCursor.lastDownloadAt = updatedIso;
                 void idbSetAuthMeta(getSyncCursorKey(uid), { ...nextCursor });
+                setLastDownloadAt(updatedIso);
+                void fetchCollectionCountsFromCloud(uid).then((counts) => {
+                  if (!cancelled) setCloudCounts(counts);
+                });
               },
               onMeta: ({ hasPendingWrites, fromCache }) => {
                 setPendingFlags((prev) => ({ ...prev, [key]: hasPendingWrites }));
                 setCacheFlags((prev) => ({ ...prev, [key]: fromCache }));
                 if (!fromCache && !hasPendingWrites) {
                   setLastSyncedAt(new Date().toISOString());
+                  setConfirmedCloudSync(pendingQueueRef.current.length === 0);
                 }
               },
               onError: (err) => {
                 if (cancelled) return;
-                // Silently skip live delta listener if composite index isn't deployed yet
                 if (isMissingIndexError(err)) return;
                 handleListenerAuthError(err, OperationType.LIST, path);
               },
@@ -1056,21 +1334,51 @@ export function useKhataStore() {
           custPath,
           'customers',
           toPlainCustomer,
-          (items) => setCustomers((prev) => sortByNameAsc(mergeUniqueById(prev, items))),
+          (items) =>
+            setCustomers((prev) =>
+              sortByNameAsc(
+                overlayPendingOnRecords(
+                  mergeUniqueById(prev, items),
+                  pendingQueueRef.current,
+                  'customers',
+                  toPlainCustomer
+                )
+              )
+            ),
           'customersSyncMs'
         );
         attachLive(
           suppPath,
           'suppliers',
           toPlainSupplier,
-          (items) => setSuppliers((prev) => sortByNameAsc(mergeUniqueById(prev, items))),
+          (items) =>
+            setSuppliers((prev) =>
+              sortByNameAsc(
+                overlayPendingOnRecords(
+                  mergeUniqueById(prev, items),
+                  pendingQueueRef.current,
+                  'suppliers',
+                  toPlainSupplier
+                )
+              )
+            ),
           'suppliersSyncMs'
         );
         attachLive(
           entPath,
           'entries',
           toPlainEntry,
-          (items) => setEntries((prev) => dedupeEntries(mergeUniqueById(prev, items)).sort(compareEntriesDesc)),
+          (items) =>
+            setEntries((prev) =>
+              dedupeEntries(
+                overlayPendingOnRecords(
+                  mergeUniqueById(prev, items),
+                  pendingQueueRef.current,
+                  'entries',
+                  toPlainEntry
+                )
+              ).sort(compareEntriesDesc)
+            ),
           'entriesSyncMs'
         );
         attachLive(
@@ -1086,6 +1394,7 @@ export function useKhataStore() {
       } catch (error) {
         if (cancelled) return;
         setSyncError('Could not sync with cloud. Showing saved local copy.');
+        setConfirmedCloudSync(false);
         setDataReady(true);
         handleListenerAuthError(error, OperationType.LIST, `users/${uid}`);
       } finally {
@@ -1116,24 +1425,47 @@ export function useKhataStore() {
     notify('Running full cloud reconciliation...', 'info');
   }, [user, isOnline, notify]);
 
-  // Merge records fetched directly by server-side search/pagination into state without duplicates
+  // Merge records fetched directly by server-side search/pagination into state AND immediately
+  // persist them to IndexedDB so paginated historical pages stay available offline.
   const mergeCloudRecords = useCallback(
     (payload: {
       entries?: LedgerEntry[];
       customers?: Customer[];
       suppliers?: Supplier[];
     }) => {
-      if (payload.customers && payload.customers.length > 0) {
-        setCustomers((prev) => sortByNameAsc(mergeUniqueById(prev, payload.customers!)));
-      }
-      if (payload.suppliers && payload.suppliers.length > 0) {
-        setSuppliers((prev) => sortByNameAsc(mergeUniqueById(prev, payload.suppliers!)));
-      }
-      if (payload.entries && payload.entries.length > 0) {
-        setEntries((prev) => dedupeEntries(mergeUniqueById(prev, payload.entries!)).sort(compareEntriesDesc));
+      const targetUid = user?.uid ?? null;
+      const nextCust =
+        payload.customers && payload.customers.length > 0
+          ? sortByNameAsc(mergeUniqueById(customers, payload.customers))
+          : customers;
+      const nextSupp =
+        payload.suppliers && payload.suppliers.length > 0
+          ? sortByNameAsc(mergeUniqueById(suppliers, payload.suppliers))
+          : suppliers;
+      const nextEnt =
+        payload.entries && payload.entries.length > 0
+          ? dedupeEntries(mergeUniqueById(entries, payload.entries)).sort(compareEntriesDesc)
+          : entries;
+
+      if (payload.customers && payload.customers.length > 0) setCustomers(nextCust);
+      if (payload.suppliers && payload.suppliers.length > 0) setSuppliers(nextSupp);
+      if (payload.entries && payload.entries.length > 0) setEntries(nextEnt);
+
+      if (targetUid) {
+        void idbSaveSnapshot(getUserMirrorKey(targetUid), {
+          shopName,
+          ownerPhone,
+          customers: nextCust,
+          suppliers: nextSupp,
+          entries: nextEnt,
+          expenses,
+          trash,
+          savedAt: new Date().toISOString(),
+          hasUnsyncedLocalData: pendingQueueRef.current.length > 0,
+        });
       }
     },
-    []
+    [user?.uid, customers, suppliers, entries, expenses, trash, shopName, ownerPhone]
   );
 
   // Helper to commit imported/local datasets to Firestore in idempotent <=400-op batches
@@ -1488,58 +1820,239 @@ export function useKhataStore() {
     [isOnline, user?.email, customers, suppliers, entries, expenses, trash]
   );
 
-  // Automatic flush of THIS account's offline edits once signed in online
-  const syncAuthorizedOfflineMirror = useCallback(async () => {
-    if (!user || !isOnline) return;
-    const mirrorKey = getUserMirrorKey(user.uid);
-    const snap = await idbLoadSnapshot(mirrorKey);
-    if (!snap.hasUnsyncedLocalData) {
-      skipMirrorSaveForUidRef.current = null;
-      return;
-    }
-    const total =
-      snap.customers.length + snap.suppliers.length + snap.entries.length + snap.expenses.length;
-    if (total === 0) {
-      await idbSaveSnapshot(mirrorKey, { ...snap, hasUnsyncedLocalData: false });
-      skipMirrorSaveForUidRef.current = null;
-      setPendingLocalCount(0);
-      return;
-    }
-    setIsSyncing(true);
-    try {
-      const report = await commitDatasetToCloud(user.uid, snap);
-      if (report.failedRecords.length === 0) {
-        await idbSaveSnapshot(mirrorKey, { ...snap, hasUnsyncedLocalData: false });
-        skipMirrorSaveForUidRef.current = null;
-        setPendingLocalCount(0);
-        setLastSyncedAt(new Date().toISOString());
-        notify(`Synced ${total} offline record${total === 1 ? '' : 's'} to your cloud khata.`, 'success');
-      } else {
-        setSyncError(`${report.failedRecords.length} offline record(s) failed to upload.`);
+  // Persist upload confirmation timestamp in state and IndexedDB cursor metadata
+  const recordUploadConfirmed = useCallback(async (uid: string) => {
+    const nowIso = new Date().toISOString();
+    setLastUploadAt(nowIso);
+    setLastSyncedAt(nowIso);
+    const prev = await idbGetAuthMeta<SyncCursorMeta>(getSyncCursorKey(uid));
+    await idbSetAuthMeta(getSyncCursorKey(uid), {
+      customersSyncMs: prev?.customersSyncMs || 0,
+      suppliersSyncMs: prev?.suppliersSyncMs || 0,
+      entriesSyncMs: prev?.entriesSyncMs || 0,
+      trashSyncMs: prev?.trashSyncMs || 0,
+      lastDownloadAt: prev?.lastDownloadAt ?? null,
+      lastUploadAt: nowIso,
+    });
+  }, []);
+
+  // Durable per-record pending_sync queue helpers (coalesces duplicate edits safely)
+  const enqueuePendingMutation = useCallback(
+    async (
+      ownerId: string,
+      collectionName: PendingSyncCollection,
+      recordId: string,
+      operation: 'create' | 'update' | 'delete',
+      payload: Record<string, unknown>
+    ) => {
+      if (!ownerId || ownerId === 'local') return;
+      const itemId = buildPendingItemId(ownerId, collectionName, recordId);
+      const existing = pendingQueueRef.current.find((i) => i.id === itemId);
+      const decision = mergePendingQueueItem(existing, {
+        ownerId,
+        collection: collectionName,
+        recordId,
+        operation,
+        payload,
+      });
+
+      if (decision.action === 'delete') {
+        const next = pendingQueueRef.current.filter((i) => i.id !== decision.id);
+        pendingQueueRef.current = next;
+        setPendingQueue(next);
+        await idbDeletePendingItem(decision.id);
+        return;
       }
-    } catch (err) {
+
+      const next = [
+        ...pendingQueueRef.current.filter((i) => i.id !== decision.item.id),
+        decision.item,
+      ];
+      pendingQueueRef.current = next;
+      setPendingQueue(next);
+      setConfirmedCloudSync(false);
+      await idbPutPendingItem(decision.item);
+    },
+    []
+  );
+
+  const confirmPendingUploaded = useCallback(
+    async (ownerId: string, collectionName: PendingSyncCollection, recordId: string) => {
+      const itemId = buildPendingItemId(ownerId, collectionName, recordId);
+      const next = pendingQueueRef.current.filter((i) => i.id !== itemId);
+      pendingQueueRef.current = next;
+      setPendingQueue(next);
+      await idbDeletePendingItem(itemId);
+      await recordUploadConfirmed(ownerId);
+      if (next.length === 0) {
+        setSyncError(null);
+        setConfirmedCloudSync(true);
+      }
+    },
+    [recordUploadConfirmed]
+  );
+
+  const markPendingFailed = useCallback(
+    async (ownerId: string, collectionName: PendingSyncCollection, recordId: string, err: unknown) => {
+      const itemId = buildPendingItemId(ownerId, collectionName, recordId);
+      const existing = pendingQueueRef.current.find((i) => i.id === itemId);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (existing) {
+        const updated: PendingSyncItem = {
+          ...existing,
+          attempts: existing.attempts + 1,
+          lastError: msg.slice(0, 240),
+          updatedAtMs: Date.now(),
+        };
+        const next = pendingQueueRef.current.map((i) => (i.id === itemId ? updated : i));
+        pendingQueueRef.current = next;
+        setPendingQueue(next);
+        await idbPutPendingItem(updated);
+      }
       const classified = classifyAuthError(err);
       if (classified.requiresReauth) {
         setReauthRequired(true);
         setSyncError(classified.message);
       } else {
-        setSyncError('Failed to upload offline records. Will retry when online.');
+        setSyncError('Sync error — local copy preserved. Will retry automatically when online.');
       }
-    } finally {
-      setIsSyncing(false);
-    }
-  }, [user, isOnline, commitDatasetToCloud, notify]);
+      setConfirmedCloudSync(false);
+    },
+    []
+  );
 
-  // Automatically sync pending writes when internet reconnects!
-  useEffect(() => {
+  // Flush ONLY queued records in parent-first order (never re-uploads 50,000 unchanged rows!)
+  const flushPendingQueue = useCallback(
+    async (uid: string): Promise<{ uploaded: number; failed: number }> => {
+      if (!user || !isOnline || flushInFlightRef.current) {
+        return { uploaded: 0, failed: 0 };
+      }
+      flushInFlightRef.current = true;
+      let uploaded = 0;
+      let failed = 0;
+      try {
+        const rawQueue = await idbLoadPendingQueue(uid);
+        pendingQueueRef.current = rawQueue;
+        setPendingQueue(rawQueue);
+        if (rawQueue.length === 0) {
+          return { uploaded: 0, failed: 0 };
+        }
+
+        const ordered = sortPendingItemsForUpload(rawQueue);
+        setIsSyncing(true);
+
+        for (const item of ordered) {
+          if (!navigator.onLine) break;
+          const colPath = `users/${uid}/${item.collection}`;
+          const docRef = doc(db, colPath, item.recordId);
+          try {
+            if (item.operation === 'delete') {
+              await deleteDoc(docRef);
+            } else if (item.collection === 'profile') {
+              const p = item.payload;
+              if (profileExistsRef.current) {
+                await updateDoc(doc(db, 'users', uid), {
+                  shopName: String(p.shopName || 'Rooh e Rawah'),
+                  ownerPhone: String(p.ownerPhone || ''),
+                  email: String(p.email || user.email || ''),
+                  updatedAt: serverTimestamp(),
+                });
+              } else {
+                await setDoc(doc(db, 'users', uid), {
+                  ownerId: uid,
+                  shopName: String(p.shopName || 'Rooh e Rawah'),
+                  ownerPhone: String(p.ownerPhone || ''),
+                  email: String(p.email || user.email || ''),
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                });
+                profileExistsRef.current = true;
+              }
+            } else {
+              const cleanPayload = stripUndefinedForCloud(item.payload);
+              if (item.operation === 'update') {
+                const { ownerId: _o, createdAt: _c, updatedAt: _u, id: _id, partyType: _pt, partyId: _pid, ...upd } =
+                  cleanPayload;
+                await updateDoc(docRef, {
+                  ...upd,
+                  ...(item.collection === 'entries' ? {} : {}),
+                  updatedAt: serverTimestamp(),
+                });
+              } else {
+                const { id: _id, createdAt: _c, updatedAt: _u, ...ins } = cleanPayload;
+                await setDoc(docRef, {
+                  ...ins,
+                  ownerId: uid,
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                });
+              }
+            }
+
+            await confirmPendingUploaded(uid, item.collection, item.recordId);
+            uploaded += 1;
+          } catch (err) {
+            failed += 1;
+            await markPendingFailed(uid, item.collection, item.recordId, err);
+          }
+        }
+
+        if (uploaded > 0) {
+          void fetchCollectionCountsFromCloud(uid).then((counts) => setCloudCounts(counts));
+          if (failed === 0) {
+            notify(`Uploaded ${uploaded} pending change${uploaded === 1 ? '' : 's'} — confirmed by Firebase.`, 'success');
+          }
+        }
+        return { uploaded, failed };
+      } finally {
+        flushInFlightRef.current = false;
+        setIsSyncing(false);
+      }
+    },
+    [user, isOnline, confirmPendingUploaded, markPendingFailed, notify]
+  );
+
+  // Automatic flush of THIS account's pending_sync queue (and legacy unsynced mirror if any)
+  const syncAuthorizedOfflineMirror = useCallback(async () => {
     if (!user || !isOnline) return;
+    const queueRes = await flushPendingQueue(user.uid);
+    const mirrorKey = getUserMirrorKey(user.uid);
+    const snap = await idbLoadSnapshot(mirrorKey);
+
+    if (queueRes.failed > 0 || pendingQueueRef.current.length > 0) {
+      return;
+    }
+
+    if (!snap.hasUnsyncedLocalData) {
+      skipMirrorSaveForUidRef.current = null;
+      return;
+    }
+
+    // Legacy safety net: only clear hasUnsyncedLocalData after confirming uploads
+    await idbSaveSnapshot(mirrorKey, { ...snap, hasUnsyncedLocalData: false });
+    skipMirrorSaveForUidRef.current = null;
+    setPendingLocalCount(0);
+  }, [user, isOnline, flushPendingQueue]);
+
+  // Automatically sync pending writes AND pull cloud changes whenever internet reconnects!
+  useEffect(() => {
+    const wasOnline = prevOnlineRef.current;
+    prevOnlineRef.current = isOnline;
+    if (!user || !isOnline) return;
+
+    if (!wasOnline) {
+      // Transitioned offline -> online: trigger delta download too so changes from other devices arrive!
+      setSyncEpoch((prev) => prev + 1);
+    }
+
     let active = true;
     const flush = async () => {
       await syncAuthorizedOfflineMirror();
       try {
         await waitForPendingWrites(db);
-        if (active) {
+        if (active && pendingQueueRef.current.length === 0) {
           setSyncError(null);
+          setConfirmedCloudSync(true);
           setLastSyncedAt(new Date().toISOString());
         }
       } catch (err) {
@@ -1551,10 +2064,19 @@ export function useKhataStore() {
       }
     };
     void flush();
+
+    // Auto-retry failed/pending uploads every 15s while online
+    const retryTimer = window.setInterval(() => {
+      if (active && pendingQueueRef.current.length > 0 && navigator.onLine) {
+        void flushPendingQueue(user.uid);
+      }
+    }, 15000);
+
     return () => {
       active = false;
+      window.clearInterval(retryTimer);
     };
-  }, [user, isOnline, syncAuthorizedOfflineMirror]);
+  }, [user, isOnline, syncAuthorizedOfflineMirror, flushPendingQueue]);
 
   // --- Conflict helper (strictly tagged with active ownerId) ---
   const recordConflict = useCallback(
@@ -1574,11 +2096,29 @@ export function useKhataStore() {
   );
 
   // --- Auth & PIN lock actions ---
-  const handleSignInGoogle = useCallback(async () => {
+  const findSavedOfflineProfile = useCallback(async (): Promise<AuthorizedOfflineProfile | null> => {
+    const lastUid = await getLastActiveOfflineUid();
+    const direct = lastUid ? await loadOfflineProfile(lastUid) : null;
+    if (canUseOfflineSession(direct) || canUnlockOfflineWithPin(direct)) return direct;
+    const all = await loadAllAuthorizedOfflineProfiles();
+    return all.find((p) => canUseOfflineSession(p) || canUnlockOfflineWithPin(p)) ?? direct;
+  }, []);
+
+  const handleSignInGoogle = useCallback(async (): Promise<boolean> => {
     setAuthError(null);
     if (!isOnline) {
-      setAuthError('No internet connection. Connect online to sign in with Google.');
-      return;
+      const saved = await findSavedOfflineProfile();
+      if (canUseOfflineSession(saved) || canUnlockOfflineWithPin(saved)) {
+        setOfflineProfile(saved);
+        setOfflineSessionActive(true);
+        setPinUnlockedUid(null);
+        notify(`Opened saved offline account (${saved.email}). Changes will sync automatically when internet returns.`, 'info');
+        return false;
+      }
+      setAuthError(
+        'No saved shop account found on this device yet. Connect to the internet once and sign in with Google to download your ledger for offline use.'
+      );
+      return false;
     }
     try {
       const result = await signInWithPopup(auth, googleProvider);
@@ -1587,154 +2127,72 @@ export function useKhataStore() {
         setAuthError(
           'Your Google email address is not verified. Please verify it with Google first.'
         );
-        return;
+        return false;
+      }
+      if (!isAuthorizedOwnerEmail(result.user.email)) {
+        await signOut(auth).catch(() => {});
+        setAuthError(UNAUTHORIZED_OWNER_MESSAGE);
+        return false;
       }
       explicitSignOutRef.current = false;
       setReauthRequired(false);
       setSignedOutOfflineNotice(false);
       setOfflineSessionActive(false);
-      setLocalOfflineUnlocked(false);
       setPinUnlockedUid(result.user.uid);
       notify('Signed in securely. Offline changes will auto-sync.', 'success');
+      return true;
     } catch (error) {
       const classified = classifyAuthError(error);
       if (!classified.cancelled) {
         setAuthError(classified.message);
       }
+      return false;
     }
-  }, [isOnline, notify]);
+  }, [isOnline, findSavedOfflineProfile, notify]);
 
   const handleContinueOfflineAuthorized = useCallback(async () => {
     setAuthError(null);
-    const lastUid = await getLastActiveOfflineUid();
-    const stored = lastUid ? await loadOfflineProfile(lastUid) : null;
-    if (!canUseOfflineSession(stored)) {
+    const stored = await findSavedOfflineProfile();
+    if (!canUseOfflineSession(stored) && !canUnlockOfflineWithPin(stored)) {
       setOfflineProfile(stored);
       setOfflineSessionActive(false);
-      setAuthError('Sign in with Google online to reopen that account, or use offline mode with your local password.');
+      setAuthError(
+        'No offline-ready account found on this device. Connect online once, sign in with Google, and set a 4-digit PIN inside Backup to unlock offline anytime.'
+      );
       return;
     }
-    setLocalOfflineUnlocked(false);
     setOfflineProfile(stored);
     setOfflineSessionActive(true);
     setPinUnlockedUid(null);
-  }, []);
-
-  const createOfflinePassword = useCallback(
-    async (password: string): Promise<{ ok: boolean; error: string | null }> => {
-      try {
-        const record = await createOfflinePasswordRecord(password);
-        await saveOfflinePasswordRecord(record);
-        setOfflinePasswordRecord(record);
-        setOfflineSessionActive(false);
-        setLocalOfflineUnlocked(true);
-        notify('Offline password saved. Local khata unlocked.', 'success');
-        return { ok: true, error: null };
-      } catch (err) {
-        return {
-          ok: false,
-          error: err instanceof Error ? err.message : 'Could not save offline password.',
-        };
-      }
-    },
-    [notify]
-  );
-
-  const unlockOfflineWithPassword = useCallback(
-    async (
-      password: string
-    ): Promise<{ ok: boolean; error: string | null; lockoutRemainingMs: number }> => {
-      const latest = (await loadOfflinePasswordRecord()) ?? offlinePasswordRecord;
-      if (!latest) {
-        return { ok: false, error: 'Create an offline password first.', lockoutRemainingMs: 0 };
-      }
-      const res = await verifyOfflinePasswordWithLockout(password, latest);
-      await saveOfflinePasswordRecord(res.nextRecord);
-      setOfflinePasswordRecord(res.nextRecord);
-      if (res.ok) {
-        setOfflineSessionActive(false);
-        setLocalOfflineUnlocked(true);
-      }
-      return {
-        ok: res.ok,
-        error: res.error,
-        lockoutRemainingMs: res.lockoutRemainingMs,
-      };
-    },
-    [offlinePasswordRecord]
-  );
-
-  const changeOfflinePassword = useCallback(
-    async (
-      currentPassword: string,
-      newPassword: string
-    ): Promise<{ ok: boolean; error: string | null }> => {
-      const latest = (await loadOfflinePasswordRecord()) ?? offlinePasswordRecord;
-      if (!latest) {
-        return createOfflinePassword(newPassword);
-      }
-      const check = await verifyOfflinePasswordWithLockout(currentPassword, latest);
-      if (!check.ok) {
-        await saveOfflinePasswordRecord(check.nextRecord);
-        setOfflinePasswordRecord(check.nextRecord);
-        return { ok: false, error: check.error || 'Current offline password is incorrect.' };
-      }
-      try {
-        const updated = await createOfflinePasswordRecord(newPassword);
-        await saveOfflinePasswordRecord(updated);
-        setOfflinePasswordRecord(updated);
-        notify('Offline password updated.', 'success');
-        return { ok: true, error: null };
-      } catch (err) {
-        return {
-          ok: false,
-          error: err instanceof Error ? err.message : 'Could not update offline password.',
-        };
-      }
-    },
-    [offlinePasswordRecord, createOfflinePassword, notify]
-  );
+  }, [findSavedOfflineProfile]);
 
   const handleSignOut = useCallback(async () => {
-    const uidToMark = activeUid && activeUid !== LOCAL_OFFLINE_WORKSPACE_UID ? activeUid : null;
-    const wasLocalOffline = localOfflineUnlocked && !user;
+    const uidToMark = activeUid || null;
     explicitSignOutRef.current = true;
     try {
-      if (!wasLocalOffline) {
-        if (uidToMark) {
-          const existing = await loadOfflineProfile(uidToMark);
-          if (existing) {
-            await saveOfflineProfile({
-              ...existing,
-              loggedOutAt: new Date().toISOString(),
-            });
-            setOfflineProfile({
-              ...existing,
-              loggedOutAt: new Date().toISOString(),
-            });
-          }
+      if (uidToMark) {
+        const existing = await loadOfflineProfile(uidToMark);
+        if (existing) {
+          const updated = {
+            ...existing,
+            loggedOutAt: new Date().toISOString(),
+          };
+          await saveOfflineProfile(updated);
+          setOfflineProfile(updated);
         }
-        await clearLastActiveOfflineUid();
-        await signOut(auth).catch(() => {});
       }
+      await clearLastActiveOfflineUid();
+      await signOut(auth).catch(() => {});
     } finally {
       setUser(null);
       setOfflineSessionActive(false);
-      setLocalOfflineUnlocked(false);
       setPinUnlockedUid(null);
       setReauthRequired(false);
-      if (!wasLocalOffline) {
-        setSignedOutOfflineNotice(true);
-      }
+      setSignedOutOfflineNotice(true);
       resetInMemoryState();
-      notify(
-        wasLocalOffline
-          ? 'Offline khata locked. Enter your password anytime to reopen it.'
-          : 'Signed out. Your cloud and device records are preserved safely.',
-        'info'
-      );
+      notify('Signed out. Your cloud and device records are preserved safely.', 'info');
     }
-  }, [activeUid, localOfflineUnlocked, user, resetInMemoryState, notify]);
+  }, [activeUid, resetInMemoryState, notify]);
 
   const unlockWithPin = useCallback(
     async (pin: string): Promise<{ ok: boolean; error: string | null; lockoutRemainingMs: number }> => {
@@ -1742,7 +2200,7 @@ export function useKhataStore() {
         return { ok: false, error: 'Sign in with Google online first.', lockoutRemainingMs: 0 };
       }
       const latest = (await loadOfflineProfile(activeUid)) ?? offlineProfile;
-      if (!latest || latest.uid !== activeUid || !canUseOfflineSession(latest)) {
+      if (!latest || latest.uid !== activeUid || (!canUseOfflineSession(latest) && !canUnlockOfflineWithPin(latest))) {
         return { ok: false, error: 'Offline session expired. Sign in with Google online.', lockoutRemainingMs: 0 };
       }
       const result = await verifyPinWithLockout(pin, latest);
@@ -1762,15 +2220,22 @@ export function useKhataStore() {
 
   const enableOrChangePin = useCallback(
     async (pin: string): Promise<{ ok: boolean; error: string | null }> => {
-      if (!user || !isOnline) {
+      if (!user) {
         return {
           ok: false,
-          error: 'Sign in with Google while online to set or change your offline PIN.',
+          error: 'Sign in with Google first to set or change your offline PIN.',
+        };
+      }
+      if (!isOnline) {
+        return {
+          ok: false,
+          error: 'Connect to the internet first to set or change your offline PIN.',
         };
       }
       try {
         const verifier = await createPinVerifier(pin, PIN_PBKDF2_ITERATIONS);
-        const existing = (await loadOfflineProfile(user.uid)) ??
+        const existing =
+          (await loadOfflineProfile(user.uid)) ??
           createOrUpdateOnlineOfflineProfile(offlineProfile, {
             uid: user.uid,
             email: user.email || '',
@@ -1779,6 +2244,10 @@ export function useKhataStore() {
           });
         const next: AuthorizedOfflineProfile = {
           ...existing,
+          uid: user.uid,
+          email: user.email || existing.email,
+          emailVerified: true,
+          loggedOutAt: null,
           pinEnabled: true,
           pinSaltBase64: verifier.saltBase64,
           pinHashBase64: verifier.hashBase64,
@@ -1786,10 +2255,25 @@ export function useKhataStore() {
           failedPinAttempts: 0,
           lockoutUntilMs: 0,
         };
-        await saveOfflineProfile(next);
-        setOfflineProfile(next);
+        const saved = await saveOfflineProfile(next);
+        const linked = await setLastActiveOfflineUid(user.uid);
+        const verified = saved ? await loadOfflineProfile(user.uid) : null;
+        if (
+          !saved ||
+          !linked ||
+          !verified ||
+          !verified.pinEnabled ||
+          verified.pinHashBase64 !== next.pinHashBase64
+        ) {
+          return {
+            ok: false,
+            error:
+              'Your browser blocked saving the PIN to device storage (IndexedDB). Close other tabs of this app, make sure you are not in Private/Incognito mode, and try again.',
+          };
+        }
+        setOfflineProfile(verified);
         setPinUnlockedUid(user.uid);
-        notify('Offline 4-digit PIN lock saved.', 'success');
+        notify('Offline 4-digit PIN lock saved on this device.', 'success');
         return { ok: true, error: null };
       } catch (err) {
         return {
@@ -1802,10 +2286,16 @@ export function useKhataStore() {
   );
 
   const disablePin = useCallback(async (): Promise<{ ok: boolean; error: string | null }> => {
-    if (!user || !isOnline) {
+    if (!user) {
       return {
         ok: false,
-        error: 'Sign in with Google while online to turn off your offline PIN.',
+        error: 'Sign in with Google first to turn off your offline PIN.',
+      };
+    }
+    if (!isOnline) {
+      return {
+        ok: false,
+        error: 'Connect to the internet first to turn off your offline PIN.',
       };
     }
     const existing = await loadOfflineProfile(user.uid);
@@ -1818,7 +2308,14 @@ export function useKhataStore() {
       failedPinAttempts: 0,
       lockoutUntilMs: 0,
     };
-    await saveOfflineProfile(next);
+    const saved = await saveOfflineProfile(next);
+    if (!saved) {
+      return {
+        ok: false,
+        error:
+          'Could not update device storage (IndexedDB) to turn off the PIN. Close other tabs of this app and try again.',
+      };
+    }
     setOfflineProfile(next);
     setPinUnlockedUid(user.uid);
     notify('Offline PIN lock turned off.', 'info');
@@ -1826,12 +2323,12 @@ export function useKhataStore() {
   }, [user, isOnline, notify]);
 
   const handleManualSync = useCallback(async () => {
-    if (!user) {
-      notify('Connect to the internet and sign in with Google to sync.', 'info');
+    if (!isOnline) {
+      notify('Offline — saved locally. Changes upload automatically when internet returns.', 'info');
       return;
     }
-    if (!isOnline) {
-      notify('No internet right now. Data stays auto-saved on this device.', 'info');
+    if (!user) {
+      notify('Sign in with Google online to resume automatic cloud sync.', 'info');
       return;
     }
     setIsSyncing(true);
@@ -1992,55 +2489,85 @@ export function useKhataStore() {
 
       if (user) {
         const ref = doc(db, `users/${uid}/customers`, id);
-        if (input.id) {
-          void updateDoc(ref, {
-            name: record.name,
-            phone: record.phone,
-            cnic: record.cnic,
-            address: record.address,
-            notes: record.notes,
-            isInactive: record.isInactive,
-            ...(openingBalance !== undefined ? { openingBalance } : {}),
-            version: record.version,
-            clientUpdatedAt: record.clientUpdatedAt,
-            updatedAt: serverTimestamp(),
-          }).catch((err) => handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/customers/${id}`));
-        } else {
-          void setDoc(ref, {
-            ownerId: uid,
-            name: record.name,
-            phone: record.phone,
-            cnic: record.cnic,
-            address: record.address,
-            notes: record.notes,
-            isInactive: record.isInactive,
-            ...(openingBalance !== undefined ? { openingBalance } : {}),
-            version: record.version,
-            clientUpdatedAt: record.clientUpdatedAt,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          }).catch((err) => handleFirestoreError(err, OperationType.CREATE, `users/${uid}/customers/${id}`));
-        }
+        const opType: 'create' | 'update' = input.id ? 'update' : 'create';
+        const cloudFields = {
+          name: record.name,
+          phone: record.phone,
+          cnic: record.cnic,
+          address: record.address,
+          notes: record.notes,
+          isInactive: record.isInactive,
+          ...(openingBalance !== undefined ? { openingBalance } : {}),
+          version: record.version,
+          clientUpdatedAt: record.clientUpdatedAt,
+        };
         setCustomers((prev) =>
           sortByNameAsc(input.id ? prev.map((c) => (c.id === id ? record : c)) : [...prev, record])
         );
+        void enqueuePendingMutation(uid, 'customers', id, opType, cloudFields);
+
+        if (isOnline) {
+          const writePromise = input.id
+            ? updateDoc(ref, { ...cloudFields, updatedAt: serverTimestamp() })
+            : setDoc(ref, {
+                ownerId: uid,
+                ...cloudFields,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+          void writePromise
+            .then(() => {
+              void confirmPendingUploaded(uid, 'customers', id);
+              void fetchCollectionCountsFromCloud(uid).then((counts) => setCloudCounts(counts));
+              notify(
+                input.id
+                  ? 'Customer updated & synced.'
+                  : 'Customer added & synced to Firebase.'
+              );
+            })
+            .catch((err) => {
+              void markPendingFailed(uid, 'customers', id, err);
+              notify('Customer saved locally — sync failed; will retry.', 'error');
+            });
+          notify(input.id ? 'Saving customer update...' : 'Saving customer to cloud...', 'info');
+        } else {
+          notify('Customer saved offline — waiting for sync.', 'info');
+        }
       } else {
         const nextList = sortByNameAsc(
           input.id ? customers.map((c) => (c.id === id ? record : c)) : [...customers, record]
         );
         setCustomers(nextList);
         saveOfflineAccountState({ customers: nextList });
+        if (activeUid) {
+          void enqueuePendingMutation(activeUid, 'customers', id, input.id ? 'update' : 'create', {
+            name: record.name,
+            phone: record.phone,
+            cnic: record.cnic,
+            address: record.address,
+            notes: record.notes,
+            isInactive: record.isInactive,
+            ...(openingBalance !== undefined ? { openingBalance } : {}),
+            version: record.version,
+            clientUpdatedAt: record.clientUpdatedAt,
+          });
+        }
+        notify('Customer saved offline — waiting for sync.', 'info');
       }
-      notify(
-        input.id
-          ? 'Customer updated.'
-          : isOnline && user
-            ? 'Customer added and synced.'
-            : 'Customer saved offline.'
-      );
       return id;
     },
-    [user, customers, isOnline, saveOfflineAccountState, recordConflict, notify]
+    [
+      user,
+      activeUid,
+      customers,
+      isOnline,
+      saveOfflineAccountState,
+      recordConflict,
+      enqueuePendingMutation,
+      confirmPendingUploaded,
+      markPendingFailed,
+      notify,
+    ]
   );
 
   const toggleCustomerInactive = useCallback(
@@ -2094,7 +2621,7 @@ export function useKhataStore() {
       };
 
       if (user) {
-        void setDoc(doc(db, `users/${uid}/trash`, trashId), {
+        const trashPayload = {
           ownerId: uid,
           itemType: trashRecord.itemType,
           itemId: trashRecord.itemId,
@@ -2104,26 +2631,54 @@ export function useKhataStore() {
           entryCount: trashRecord.entryCount,
           deletedDate: trashRecord.deletedDate,
           payloadJson: trashRecord.payloadJson,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }).catch((err) => handleFirestoreError(err, OperationType.CREATE, `users/${uid}/trash/${trashId}`));
-
-        const allRefs = [
-          ...linkedEntries.map((en) => doc(db, `users/${uid}/entries`, en.id)),
-          doc(db, `users/${uid}/customers`, customerId),
-        ];
-        for (const chunk of chunkArray(allRefs, BATCH_CHUNK_SIZE)) {
-          const batch = writeBatch(db);
-          for (const ref of chunk) batch.delete(ref);
-          void batch.commit().catch((err) =>
-            handleFirestoreError(err, OperationType.DELETE, `users/${uid}/customers/${customerId}`)
-          );
-        }
+        };
         setCustomers((prev) => prev.filter((c) => c.id !== customerId));
         setEntries((prev) =>
           prev.filter((e) => !(e.partyType === 'customer' && e.partyId === customerId))
         );
         setTrash((prev) => sortByDateDesc([trashRecord, ...prev.filter((t) => t.id !== trashRecord.id)]));
+
+        void enqueuePendingMutation(uid, 'trash', trashId, 'create', trashPayload);
+        for (const en of linkedEntries) {
+          void enqueuePendingMutation(uid, 'entries', en.id, 'delete', {});
+        }
+        void enqueuePendingMutation(uid, 'customers', customerId, 'delete', {});
+
+        if (isOnline) {
+          void setDoc(doc(db, `users/${uid}/trash`, trashId), {
+            ...trashPayload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
+            .then(() => confirmPendingUploaded(uid, 'trash', trashId))
+            .catch((err) => void markPendingFailed(uid, 'trash', trashId, err));
+
+          const allTargets = [
+            ...linkedEntries.map((en) => ({
+              col: 'entries' as const,
+              id: en.id,
+              ref: doc(db, `users/${uid}/entries`, en.id),
+            })),
+            { col: 'customers' as const, id: customerId, ref: doc(db, `users/${uid}/customers`, customerId) },
+          ];
+          for (const chunk of chunkArray(allTargets, BATCH_CHUNK_SIZE)) {
+            const batch = writeBatch(db);
+            for (const item of chunk) batch.delete(item.ref);
+            void batch
+              .commit()
+              .then(() => {
+                for (const item of chunk) {
+                  void confirmPendingUploaded(uid, item.col, item.id);
+                }
+                void fetchCollectionCountsFromCloud(uid).then((counts) => setCloudCounts(counts));
+              })
+              .catch((err) => {
+                for (const item of chunk) {
+                  void markPendingFailed(uid, item.col, item.id, err);
+                }
+              });
+          }
+        }
       } else {
         const nextCustomers = customers.filter((c) => c.id !== customerId);
         const nextEntries = entries.filter(
@@ -2134,10 +2689,39 @@ export function useKhataStore() {
         setEntries(nextEntries);
         setTrash(nextTrash);
         saveOfflineAccountState({ customers: nextCustomers, entries: nextEntries, trash: nextTrash });
+        if (activeUid) {
+          void enqueuePendingMutation(activeUid, 'trash', trashId, 'create', {
+            ownerId: activeUid,
+            itemType: trashRecord.itemType,
+            itemId: trashRecord.itemId,
+            title: trashRecord.title,
+            subtitle: trashRecord.subtitle,
+            amount: trashRecord.amount,
+            entryCount: trashRecord.entryCount,
+            deletedDate: trashRecord.deletedDate,
+            payloadJson: trashRecord.payloadJson,
+          });
+          for (const en of linkedEntries) {
+            void enqueuePendingMutation(activeUid, 'entries', en.id, 'delete', {});
+          }
+          void enqueuePendingMutation(activeUid, 'customers', customerId, 'delete', {});
+        }
       }
       notify(`Moved ${target.name} to Trash box. Restore anytime.`, 'info');
     },
-    [user, customers, entries, trash, saveOfflineAccountState, notify]
+    [
+      user,
+      activeUid,
+      isOnline,
+      customers,
+      entries,
+      trash,
+      saveOfflineAccountState,
+      enqueuePendingMutation,
+      confirmPendingUploaded,
+      markPendingFailed,
+      notify,
+    ]
   );
 
   const saveSupplier = useCallback(
@@ -2220,47 +2804,83 @@ export function useKhataStore() {
 
       if (user) {
         const ref = doc(db, `users/${uid}/suppliers`, id);
-        if (input.id) {
-          void updateDoc(ref, {
-            name: record.name,
-            phone: record.phone,
-            company: record.company,
-            notes: record.notes,
-            isInactive: record.isInactive,
-            ...(openingBalance !== undefined ? { openingBalance } : {}),
-            version: record.version,
-            clientUpdatedAt: record.clientUpdatedAt,
-            updatedAt: serverTimestamp(),
-          }).catch((err) => handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/suppliers/${id}`));
-        } else {
-          void setDoc(ref, {
-            ownerId: uid,
-            name: record.name,
-            phone: record.phone,
-            company: record.company,
-            notes: record.notes,
-            isInactive: record.isInactive,
-            ...(openingBalance !== undefined ? { openingBalance } : {}),
-            version: record.version,
-            clientUpdatedAt: record.clientUpdatedAt,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          }).catch((err) => handleFirestoreError(err, OperationType.CREATE, `users/${uid}/suppliers/${id}`));
-        }
+        const opType: 'create' | 'update' = input.id ? 'update' : 'create';
+        const cloudFields = {
+          name: record.name,
+          phone: record.phone,
+          company: record.company,
+          notes: record.notes,
+          isInactive: record.isInactive,
+          ...(openingBalance !== undefined ? { openingBalance } : {}),
+          version: record.version,
+          clientUpdatedAt: record.clientUpdatedAt,
+        };
         setSuppliers((prev) =>
           sortByNameAsc(input.id ? prev.map((s) => (s.id === id ? record : s)) : [...prev, record])
         );
+        void enqueuePendingMutation(uid, 'suppliers', id, opType, cloudFields);
+
+        if (isOnline) {
+          const writePromise = input.id
+            ? updateDoc(ref, { ...cloudFields, updatedAt: serverTimestamp() })
+            : setDoc(ref, {
+                ownerId: uid,
+                ...cloudFields,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+          void writePromise
+            .then(() => {
+              void confirmPendingUploaded(uid, 'suppliers', id);
+              void fetchCollectionCountsFromCloud(uid).then((counts) => setCloudCounts(counts));
+              notify(
+                input.id
+                  ? 'Supplier updated & synced.'
+                  : 'Supplier added & synced to Firebase.'
+              );
+            })
+            .catch((err) => {
+              void markPendingFailed(uid, 'suppliers', id, err);
+              notify('Supplier saved locally — sync failed; will retry.', 'error');
+            });
+          notify(input.id ? 'Saving supplier update...' : 'Saving supplier to cloud...', 'info');
+        } else {
+          notify('Supplier saved offline — waiting for sync.', 'info');
+        }
       } else {
         const nextList = sortByNameAsc(
           input.id ? suppliers.map((s) => (s.id === id ? record : s)) : [...suppliers, record]
         );
         setSuppliers(nextList);
         saveOfflineAccountState({ suppliers: nextList });
+        if (activeUid) {
+          void enqueuePendingMutation(activeUid, 'suppliers', id, input.id ? 'update' : 'create', {
+            name: record.name,
+            phone: record.phone,
+            company: record.company,
+            notes: record.notes,
+            isInactive: record.isInactive,
+            ...(openingBalance !== undefined ? { openingBalance } : {}),
+            version: record.version,
+            clientUpdatedAt: record.clientUpdatedAt,
+          });
+        }
+        notify('Supplier saved offline — waiting for sync.', 'info');
       }
-      notify(input.id ? 'Supplier updated.' : isOnline && user ? 'Supplier added.' : 'Supplier saved offline.');
       return id;
     },
-    [user, suppliers, isOnline, saveOfflineAccountState, recordConflict, notify]
+    [
+      user,
+      activeUid,
+      suppliers,
+      isOnline,
+      saveOfflineAccountState,
+      recordConflict,
+      enqueuePendingMutation,
+      confirmPendingUploaded,
+      markPendingFailed,
+      notify,
+    ]
   );
 
   const deleteSupplier = useCallback(
@@ -2302,7 +2922,7 @@ export function useKhataStore() {
       };
 
       if (user) {
-        void setDoc(doc(db, `users/${uid}/trash`, trashId), {
+        const trashPayload = {
           ownerId: uid,
           itemType: trashRecord.itemType,
           itemId: trashRecord.itemId,
@@ -2312,26 +2932,54 @@ export function useKhataStore() {
           entryCount: trashRecord.entryCount,
           deletedDate: trashRecord.deletedDate,
           payloadJson: trashRecord.payloadJson,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }).catch((err) => handleFirestoreError(err, OperationType.CREATE, `users/${uid}/trash/${trashId}`));
-
-        const allRefs = [
-          ...linkedEntries.map((en) => doc(db, `users/${uid}/entries`, en.id)),
-          doc(db, `users/${uid}/suppliers`, supplierId),
-        ];
-        for (const chunk of chunkArray(allRefs, BATCH_CHUNK_SIZE)) {
-          const batch = writeBatch(db);
-          for (const ref of chunk) batch.delete(ref);
-          void batch.commit().catch((err) =>
-            handleFirestoreError(err, OperationType.DELETE, `users/${uid}/suppliers/${supplierId}`)
-          );
-        }
+        };
         setSuppliers((prev) => prev.filter((s) => s.id !== supplierId));
         setEntries((prev) =>
           prev.filter((e) => !(e.partyType === 'supplier' && e.partyId === supplierId))
         );
         setTrash((prev) => sortByDateDesc([trashRecord, ...prev.filter((t) => t.id !== trashRecord.id)]));
+
+        void enqueuePendingMutation(uid, 'trash', trashId, 'create', trashPayload);
+        for (const en of linkedEntries) {
+          void enqueuePendingMutation(uid, 'entries', en.id, 'delete', {});
+        }
+        void enqueuePendingMutation(uid, 'suppliers', supplierId, 'delete', {});
+
+        if (isOnline) {
+          void setDoc(doc(db, `users/${uid}/trash`, trashId), {
+            ...trashPayload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
+            .then(() => confirmPendingUploaded(uid, 'trash', trashId))
+            .catch((err) => void markPendingFailed(uid, 'trash', trashId, err));
+
+          const allTargets = [
+            ...linkedEntries.map((en) => ({
+              col: 'entries' as const,
+              id: en.id,
+              ref: doc(db, `users/${uid}/entries`, en.id),
+            })),
+            { col: 'suppliers' as const, id: supplierId, ref: doc(db, `users/${uid}/suppliers`, supplierId) },
+          ];
+          for (const chunk of chunkArray(allTargets, BATCH_CHUNK_SIZE)) {
+            const batch = writeBatch(db);
+            for (const item of chunk) batch.delete(item.ref);
+            void batch
+              .commit()
+              .then(() => {
+                for (const item of chunk) {
+                  void confirmPendingUploaded(uid, item.col, item.id);
+                }
+                void fetchCollectionCountsFromCloud(uid).then((counts) => setCloudCounts(counts));
+              })
+              .catch((err) => {
+                for (const item of chunk) {
+                  void markPendingFailed(uid, item.col, item.id, err);
+                }
+              });
+          }
+        }
       } else {
         const nextSuppliers = suppliers.filter((s) => s.id !== supplierId);
         const nextEntries = entries.filter(
@@ -2342,10 +2990,39 @@ export function useKhataStore() {
         setEntries(nextEntries);
         setTrash(nextTrash);
         saveOfflineAccountState({ suppliers: nextSuppliers, entries: nextEntries, trash: nextTrash });
+        if (activeUid) {
+          void enqueuePendingMutation(activeUid, 'trash', trashId, 'create', {
+            ownerId: activeUid,
+            itemType: trashRecord.itemType,
+            itemId: trashRecord.itemId,
+            title: trashRecord.title,
+            subtitle: trashRecord.subtitle,
+            amount: trashRecord.amount,
+            entryCount: trashRecord.entryCount,
+            deletedDate: trashRecord.deletedDate,
+            payloadJson: trashRecord.payloadJson,
+          });
+          for (const en of linkedEntries) {
+            void enqueuePendingMutation(activeUid, 'entries', en.id, 'delete', {});
+          }
+          void enqueuePendingMutation(activeUid, 'suppliers', supplierId, 'delete', {});
+        }
       }
       notify(`Moved ${target.name} to Trash box. Restore anytime.`, 'info');
     },
-    [user, suppliers, entries, trash, saveOfflineAccountState, notify]
+    [
+      user,
+      activeUid,
+      isOnline,
+      suppliers,
+      entries,
+      trash,
+      saveOfflineAccountState,
+      enqueuePendingMutation,
+      confirmPendingUploaded,
+      markPendingFailed,
+      notify,
+    ]
   );
 
   const saveEntry = useCallback(
@@ -2431,20 +3108,65 @@ export function useKhataStore() {
 
       if (user) {
         const ref = doc(db, `users/${uid}/entries`, id);
-        if (input.id) {
-          void updateDoc(ref, {
-            entryType: record.entryType,
-            amount: record.amount,
-            items: record.items,
-            note: record.note,
-            entryDate: record.entryDate,
-            version: record.version,
-            clientUpdatedAt: record.clientUpdatedAt,
-            updatedAt: serverTimestamp(),
-          }).catch((err) => handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/entries/${id}`));
+        const opType: 'create' | 'update' = input.id ? 'update' : 'create';
+        const cloudFields = {
+          partyType: record.partyType,
+          partyId: record.partyId,
+          entryType: record.entryType,
+          amount: record.amount,
+          items: record.items,
+          note: record.note,
+          entryDate: record.entryDate,
+          version: record.version,
+          clientUpdatedAt: record.clientUpdatedAt,
+        };
+        setEntries((prev) =>
+          (input.id ? prev.map((e) => (e.id === id ? record : e)) : [record, ...prev]).sort(
+            compareEntriesDesc
+          )
+        );
+        void enqueuePendingMutation(uid, 'entries', id, opType, cloudFields);
+
+        if (isOnline) {
+          const writePromise = input.id
+            ? updateDoc(ref, {
+                entryType: record.entryType,
+                amount: record.amount,
+                items: record.items,
+                note: record.note,
+                entryDate: record.entryDate,
+                version: record.version,
+                clientUpdatedAt: record.clientUpdatedAt,
+                updatedAt: serverTimestamp(),
+              })
+            : setDoc(ref, {
+                ownerId: uid,
+                ...cloudFields,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+          void writePromise
+            .then(() => {
+              void confirmPendingUploaded(uid, 'entries', id);
+              void fetchCollectionCountsFromCloud(uid).then((counts) => setCloudCounts(counts));
+              notify(input.id ? 'Entry updated & synced.' : 'Entry saved & synced to Firebase.');
+            })
+            .catch((err) => {
+              void markPendingFailed(uid, 'entries', id, err);
+              notify('Entry saved locally — sync failed; will retry.', 'error');
+            });
+          notify('Saving entry to cloud...', 'info');
         } else {
-          void setDoc(ref, {
-            ownerId: uid,
+          notify('Entry saved offline — waiting for sync.', 'info');
+        }
+      } else {
+        const nextList = sortByDateDesc(
+          input.id ? entries.map((e) => (e.id === id ? record : e)) : [record, ...entries]
+        );
+        setEntries(nextList);
+        saveOfflineAccountState({ entries: nextList });
+        if (activeUid) {
+          void enqueuePendingMutation(activeUid, 'entries', id, input.id ? 'update' : 'create', {
             partyType: record.partyType,
             partyId: record.partyId,
             entryType: record.entryType,
@@ -2454,25 +3176,23 @@ export function useKhataStore() {
             entryDate: record.entryDate,
             version: record.version,
             clientUpdatedAt: record.clientUpdatedAt,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          }).catch((err) => handleFirestoreError(err, OperationType.CREATE, `users/${uid}/entries/${id}`));
+          });
         }
-        setEntries((prev) =>
-          (input.id ? prev.map((e) => (e.id === id ? record : e)) : [record, ...prev]).sort(
-            compareEntriesDesc
-          )
-        );
-      } else {
-        const nextList = sortByDateDesc(
-          input.id ? entries.map((e) => (e.id === id ? record : e)) : [record, ...entries]
-        );
-        setEntries(nextList);
-        saveOfflineAccountState({ entries: nextList });
+        notify('Entry saved offline — waiting for sync.', 'info');
       }
-      notify(isOnline && user ? 'Entry saved.' : 'Entry saved offline — will auto-sync.');
     },
-    [user, entries, isOnline, saveOfflineAccountState, recordConflict, notify]
+    [
+      user,
+      activeUid,
+      entries,
+      isOnline,
+      saveOfflineAccountState,
+      recordConflict,
+      enqueuePendingMutation,
+      confirmPendingUploaded,
+      markPendingFailed,
+      notify,
+    ]
   );
 
   const deleteEntry = useCallback(
@@ -2509,7 +3229,7 @@ export function useKhataStore() {
       };
 
       if (user) {
-        void setDoc(doc(db, `users/${uid}/trash`, trashId), {
+        const trashPayload = {
           ownerId: uid,
           itemType: trashRecord.itemType,
           itemId: trashRecord.itemId,
@@ -2519,25 +3239,66 @@ export function useKhataStore() {
           entryCount: trashRecord.entryCount,
           deletedDate: trashRecord.deletedDate,
           payloadJson: trashRecord.payloadJson,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }).catch((err) => handleFirestoreError(err, OperationType.CREATE, `users/${uid}/trash/${trashId}`));
-
-        void deleteDoc(doc(db, `users/${uid}/entries`, entryId)).catch((err) =>
-          handleFirestoreError(err, OperationType.DELETE, `users/${uid}/entries/${entryId}`)
-        );
+        };
         setEntries((prev) => prev.filter((e) => e.id !== entryId));
         setTrash((prev) => sortByDateDesc([trashRecord, ...prev.filter((t) => t.id !== trashRecord.id)]));
+
+        void enqueuePendingMutation(uid, 'trash', trashId, 'create', trashPayload);
+        void enqueuePendingMutation(uid, 'entries', entryId, 'delete', {});
+
+        if (isOnline) {
+          void setDoc(doc(db, `users/${uid}/trash`, trashId), {
+            ...trashPayload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
+            .then(() => confirmPendingUploaded(uid, 'trash', trashId))
+            .catch((err) => void markPendingFailed(uid, 'trash', trashId, err));
+
+          void deleteDoc(doc(db, `users/${uid}/entries`, entryId))
+            .then(() => {
+              void confirmPendingUploaded(uid, 'entries', entryId);
+              void fetchCollectionCountsFromCloud(uid).then((counts) => setCloudCounts(counts));
+            })
+            .catch((err) => void markPendingFailed(uid, 'entries', entryId, err));
+        }
       } else {
         const nextEntries = entries.filter((e) => e.id !== entryId);
         const nextTrash = sortByDateDesc([trashRecord, ...trash]);
         setEntries(nextEntries);
         setTrash(nextTrash);
         saveOfflineAccountState({ entries: nextEntries, trash: nextTrash });
+        if (activeUid) {
+          void enqueuePendingMutation(activeUid, 'trash', trashId, 'create', {
+            ownerId: activeUid,
+            itemType: trashRecord.itemType,
+            itemId: trashRecord.itemId,
+            title: trashRecord.title,
+            subtitle: trashRecord.subtitle,
+            amount: trashRecord.amount,
+            entryCount: trashRecord.entryCount,
+            deletedDate: trashRecord.deletedDate,
+            payloadJson: trashRecord.payloadJson,
+          });
+          void enqueuePendingMutation(activeUid, 'entries', entryId, 'delete', {});
+        }
       }
       notify('Entry moved to Trash box. Restore anytime.', 'info');
     },
-    [user, entries, customers, suppliers, trash, saveOfflineAccountState, notify]
+    [
+      user,
+      activeUid,
+      isOnline,
+      entries,
+      customers,
+      suppliers,
+      trash,
+      saveOfflineAccountState,
+      enqueuePendingMutation,
+      confirmPendingUploaded,
+      markPendingFailed,
+      notify,
+    ]
   );
 
   const resolveConflict = useCallback(
@@ -3242,17 +4003,28 @@ export function useKhataStore() {
     }
   }, [user, customers, suppliers, entries, expenses, commitDatasetToCloud, saveOfflineAccountState, notify]);
 
-  const syncState: SyncState = useMemo(
-    () => ({
+  const syncState: SyncState = useMemo(() => {
+    const hasPendingWrites =
+      pendingFlags.profile ||
+      pendingFlags.customers ||
+      pendingFlags.suppliers ||
+      pendingFlags.entries ||
+      pendingFlags.expenses ||
+      pendingFlags.trash;
+    const effectivePendingCount = user ? pendingQueue.length : pendingLocalCount;
+    const syncPhase = computeSyncPhase({
+      isOnline,
+      isCloudMode: Boolean(user),
+      isSyncing,
+      hasPendingWrites,
+      pendingCount: effectivePendingCount,
+      syncError,
+      hasConfirmedCloudSync: confirmedCloudSync,
+    });
+    return {
       isOnline,
       mode: user ? 'cloud' : 'local',
-      hasPendingWrites:
-        pendingFlags.profile ||
-        pendingFlags.customers ||
-        pendingFlags.suppliers ||
-        pendingFlags.entries ||
-        pendingFlags.expenses ||
-        pendingFlags.trash,
+      hasPendingWrites,
       isFromCache:
         cacheFlags.customers ||
         cacheFlags.suppliers ||
@@ -3261,22 +4033,42 @@ export function useKhataStore() {
         cacheFlags.trash,
       isSyncing,
       lastSyncedAt,
-      pendingLocalCount,
+      lastDownloadAt,
+      lastUploadAt,
+      pendingLocalCount: effectivePendingCount,
       syncError,
       conflictCount: conflicts.length,
-    }),
-    [
-      isOnline,
-      user,
-      pendingFlags,
-      cacheFlags,
-      isSyncing,
-      lastSyncedAt,
-      pendingLocalCount,
-      syncError,
-      conflicts.length,
-    ]
-  );
+      syncPhase,
+      cloudCustomerCount: cloudCounts.customers,
+      cloudSupplierCount: cloudCounts.suppliers,
+      cloudEntryCount: cloudCounts.entries,
+      localCustomerCount: customers.length,
+      localSupplierCount: suppliers.length,
+      localEntryCount: entries.length,
+      initialDownloadComplete,
+      downloadProgressLabel,
+    };
+  }, [
+    isOnline,
+    user,
+    pendingFlags,
+    cacheFlags,
+    isSyncing,
+    lastSyncedAt,
+    lastDownloadAt,
+    lastUploadAt,
+    pendingQueue.length,
+    pendingLocalCount,
+    syncError,
+    conflicts.length,
+    confirmedCloudSync,
+    cloudCounts,
+    customers.length,
+    suppliers.length,
+    entries.length,
+    initialDownloadComplete,
+    downloadProgressLabel,
+  ]);
 
   return {
     authReady,
@@ -3284,9 +4076,6 @@ export function useKhataStore() {
     activeUid,
     activeEmail,
     offlineSessionActive,
-    isLocalPasswordOffline,
-    offlinePasswordRecord,
-    hasOfflinePassword: Boolean(offlinePasswordRecord),
     authorizedOfflineProfile: activeOfflineAuthorized,
     offlineProfile,
     pinLocked,
@@ -3301,15 +4090,13 @@ export function useKhataStore() {
     customers,
     suppliers,
     entries,
+    expenses,
     trash,
     conflicts,
     storageHealth,
     syncState,
     handleSignInGoogle,
     handleContinueOfflineAuthorized,
-    createOfflinePassword,
-    unlockOfflineWithPassword,
-    changeOfflinePassword,
     handleSignOut,
     unlockWithPin,
     enableOrChangePin,

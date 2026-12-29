@@ -4,6 +4,7 @@ import {
   doc,
   documentId,
   getAggregateFromServer,
+  getCountFromServer,
   getDoc,
   getDocs,
   limit,
@@ -360,4 +361,35 @@ export async function fetchPartyTotalsFromCloud(
     }
     throw err;
   }
+}
+
+export interface CloudCollectionCounts {
+  customers: number | null;
+  suppliers: number | null;
+  entries: number | null;
+}
+
+/**
+ * Fetches exact server-side document counts for customers, suppliers, and entries
+ * using getCountFromServer (much cheaper than downloading documents).
+ */
+export async function fetchCollectionCountsFromCloud(uid: string): Promise<CloudCollectionCounts> {
+  const countOne = async (colName: 'customers' | 'suppliers' | 'entries'): Promise<number | null> => {
+    try {
+      const q = query(
+        collection(db, `users/${uid}/${colName}`),
+        where('ownerId', '==', uid)
+      );
+      const snap = await getCountFromServer(q);
+      return Number(snap.data().count);
+    } catch {
+      return null;
+    }
+  };
+  const [customers, suppliers, entries] = await Promise.all([
+    countOne('customers'),
+    countOne('suppliers'),
+    countOne('entries'),
+  ]);
+  return { customers, suppliers, entries };
 }

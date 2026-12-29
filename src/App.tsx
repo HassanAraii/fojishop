@@ -5,16 +5,22 @@
 
 import { useState } from 'react';
 import { AlertTriangle, Database, LogOut, RefreshCw, X } from 'lucide-react';
+import { AdminLoginScreen } from './components/AdminLoginScreen';
 import { BackupsSyncView } from './components/BackupsSyncView';
 import { EntryModal } from './components/EntryModal';
-import { OfflinePasswordScreen } from './components/OfflinePasswordScreen';
 import { PartyDetailView } from './components/PartyDetailView';
 import { PartyListView } from './components/PartyListView';
 import { PartyModal } from './components/PartyModal';
 import { PinLockScreen } from './components/PinLockScreen';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { PWAUpdateBanner } from './components/PWAUpdateBanner';
 import { TrashBoxView } from './components/TrashBoxView';
 import { WelcomeScreen } from './components/WelcomeScreen';
+import { useAdminLock } from './hooks/useAdminLock';
 import { useKhataStore } from './hooks/useKhataStore';
+import { useBackupManager } from './hooks/useBackupManager';
+import { isAuthorizedOwnerEmail } from './lib/offlineAuth';
+import { formatRemainingDuration } from './utils/backupScheduler';
 import { buildExportFileName, downloadJsonFile } from './lib/localStore';
 import type {
   Customer,
@@ -36,6 +42,19 @@ type ViewMode = 'customers' | 'suppliers' | 'trash' | 'backups';
 
 export default function App() {
   const store = useKhataStore();
+  const adminLock = useAdminLock();
+  const backupManager = useBackupManager({
+    uid: store.activeUid,
+    dataReady: store.dataReady,
+    shopName: store.shopName,
+    ownerPhone: store.ownerPhone,
+    customers: store.customers,
+    suppliers: store.suppliers,
+    entries: store.entries,
+    expenses: store.expenses,
+    trash: store.trash,
+    notify: store.notify,
+  });
   const [view, setView] = useState<ViewMode>('customers');
   const [previousView, setPreviousView] = useState<'customers' | 'suppliers' | 'backups'>('customers');
   const [selectedParty, setSelectedParty] = useState<{
@@ -66,66 +85,121 @@ export default function App() {
   });
 
   const [confirmHeaderSignOut, setConfirmHeaderSignOut] = useState(false);
-  const [showOfflinePassword, setShowOfflinePassword] = useState(false);
+  const [offlineMethodChosen, setOfflineMethodChosen] = useState<boolean>(() => {
+    try {
+      return window.sessionStorage.getItem('rooh_e_rawah_offline_chosen_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
 
-  if (!store.authReady) {
-    return (
-      <div className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-[#f7f9f8] px-6 text-center">
-        <span className="text-xl font-bold tracking-tight text-[#111815]">
-          Rooh e <span className="text-[#196144]">Rawah</span>
-        </span>
-        <p className="text-sm text-[#5d6c65]">Loading your khata...</p>
-      </div>
-    );
-  }
+  const setOfflineMethodChosenSafe = (chosen: boolean) => {
+    setOfflineMethodChosen(chosen);
+    try {
+      if (chosen) {
+        window.sessionStorage.setItem('rooh_e_rawah_offline_chosen_v1', '1');
+      } else {
+        window.sessionStorage.removeItem('rooh_e_rawah_offline_chosen_v1');
+      }
+    } catch {
+      // Ignore restricted sessionStorage environments
+    }
+  };
 
-  if (!store.activeUid) {
-    if (showOfflinePassword) {
-      return (
-        <OfflinePasswordScreen
-          hasPassword={store.hasOfflinePassword}
-          lockoutUntilMs={store.offlinePasswordRecord?.lockoutUntilMs ?? 0}
-          onCreatePassword={async (pw) => {
-            const res = await store.createOfflinePassword(pw);
-            if (res.ok) setShowOfflinePassword(false);
-            return res;
-          }}
-          onUnlockPassword={async (pw) => {
-            const res = await store.unlockOfflineWithPassword(pw);
-            if (res.ok) setShowOfflinePassword(false);
-            return res;
-          }}
-          onBack={() => setShowOfflinePassword(false)}
-        />
+  const canManageAdminPassword = Boolean(
+    store.user && store.syncState.isOnline && isAuthorizedOwnerEmail(store.user.email)
+  );
+
+  const handleLockAdmin = () => {
+    setOfflineMethodChosenSafe(false);
+    adminLock.lockAdminSession();
+  };
+
+  const handleFullSignOut = async () => {
+    setOfflineMethodChosenSafe(false);
+    adminLock.lockAdminSession();
+    setSelectedParty(null);
+    setView('customers');
+    await store.handleSignOut();
+  };
+
+  const handleRecoverAdminWithGoogle = async () => {
+    const ok = await store.handleSignInGoogle();
+    if (ok) {
+      adminLock.unlockAfterVerifiedGoogle();
+      setView('backups');
+      store.notify(
+        'Google owner verified. Set a new Admin Password inside Backup & Sync.',
+        'success'
       );
     }
+  };
 
-    return (
-      <WelcomeScreen
-        isOnline={store.syncState.isOnline}
-        authError={store.authError}
-        hasOfflinePassword={store.hasOfflinePassword}
-        authorizedOfflineProfile={store.authorizedOfflineProfile}
-        signedOutOfflineNotice={store.signedOutOfflineNotice}
-        onSignInGoogle={() => void store.handleSignInGoogle()}
-        onOpenOfflinePassword={() => setShowOfflinePassword(true)}
-        onContinueOffline={() => void store.handleContinueOfflineAuthorized()}
-      />
-    );
-  }
+  return (
+    <>
+      {(() => {
+        if (!store.authReady || !adminLock.adminReady) {
+          return (
+            <div className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-[#f7f9f8] px-6 text-center">
+              <span className="text-xl font-bold tracking-tight text-[#111815]">
+                Rooh e <span className="text-[#196144]">Rawah</span>
+              </span>
+              <p className="text-sm text-[#5d6c65]">Loading your khata...</p>
+            </div>
+          );
+        }
 
-  if (store.pinLocked && store.offlineProfile) {
-    return (
-      <PinLockScreen
-        email={store.offlineProfile.email}
-        lockoutUntilMs={store.offlineProfile.lockoutUntilMs}
-        isOnline={store.syncState.isOnline}
-        onUnlock={store.unlockWithPin}
-        onSignInGoogle={() => void store.handleSignInGoogle()}
-        onSignOut={() => void store.handleSignOut()}
-      />
-    );
-  }
+        // Step 1: Admin Login before showing any access method or dashboard
+        if (!adminLock.adminUnlocked) {
+          return (
+            <AdminLoginScreen
+              hasPasswordSet={adminLock.hasPasswordSet}
+              lockoutUntilMs={adminLock.lockoutUntilMs}
+              isOnline={store.syncState.isOnline}
+              authError={store.authError}
+              onLogin={adminLock.loginWithPassword}
+              onSetupPassword={adminLock.setupInitialPassword}
+              onRecoverWithGoogle={() => void handleRecoverAdminWithGoogle()}
+            />
+          );
+        }
+
+        // Step 2: Choose Access Method (Google Sign-In or Unlock Offline)
+        if (!store.activeUid || (!store.user && !offlineMethodChosen)) {
+          return (
+            <WelcomeScreen
+              isOnline={store.syncState.isOnline}
+              authError={store.authError}
+              authorizedOfflineProfile={store.authorizedOfflineProfile}
+              signedOutOfflineNotice={store.signedOutOfflineNotice}
+              onSignInGoogle={() => {
+                if (!store.syncState.isOnline && store.authorizedOfflineProfile) {
+                  setOfflineMethodChosenSafe(true);
+                }
+                void store.handleSignInGoogle();
+              }}
+              onContinueOffline={() => {
+                setOfflineMethodChosenSafe(true);
+                void store.handleContinueOfflineAuthorized();
+              }}
+              onLockAdmin={handleLockAdmin}
+            />
+          );
+        }
+
+        // Offline PIN unlock for the authorized owner's saved register
+        if (store.pinLocked && store.offlineProfile) {
+          return (
+            <PinLockScreen
+              email={store.offlineProfile.email}
+              lockoutUntilMs={store.offlineProfile.lockoutUntilMs}
+              isOnline={store.syncState.isOnline}
+              onUnlock={store.unlockWithPin}
+              onSignInGoogle={() => void store.handleSignInGoogle()}
+              onSignOut={() => void handleFullSignOut()}
+            />
+          );
+        }
 
   const handleSelectTab = (next: ViewMode) => {
     if (next === 'trash' && (view === 'customers' || view === 'suppliers' || view === 'backups')) {
@@ -147,20 +221,7 @@ export default function App() {
   };
 
   const handleExportFullBackup = () => {
-    const backup: KhataBackup = {
-      version: 1,
-      app: 'rooh-e-rawah-khata',
-      exportedAt: new Date().toISOString(),
-      shopName: store.shopName,
-      ownerPhone: store.ownerPhone,
-      customers: store.customers,
-      suppliers: store.suppliers,
-      entries: store.entries,
-      expenses: [],
-      trash: store.trash,
-    };
-    downloadJsonFile(backup, buildExportFileName(`${store.shopName}-backup`));
-    store.notify('Full JSON backup downloaded.', 'success');
+    void backupManager.runManualBackup();
   };
 
   const handleImportFile = async (file: File, mode: 'merge' | 'restore') => {
@@ -200,18 +261,18 @@ export default function App() {
   const hasUnsyncedChanges =
     store.syncState.hasPendingWrites || store.syncState.pendingLocalCount > 0;
   const statusWord = !store.syncState.isOnline
-    ? 'Offline (saved locally)'
+    ? 'Offline — Saved locally'
     : store.reauthRequired
       ? 'Sign in required — local copy safe'
       : store.user
         ? store.syncState.syncError
-          ? 'Sync error — local copy safe'
-          : isSyncBusy
-            ? 'Pending cloud sync...'
-            : store.syncState.isFromCache
-              ? 'Cached offline — waiting for server'
-              : 'Synced with cloud'
-        : 'Sign in online to sync';
+          ? 'Error — Synchronization failed; local copy preserved'
+          : store.syncState.isSyncing
+            ? 'Syncing — Uploading or downloading'
+            : hasUnsyncedChanges || store.syncState.syncPhase === 'pending'
+              ? 'Pending — Waiting for internet synchronization'
+              : 'Synced — Confirmed by Firestore'
+        : 'Offline — Saved locally';
 
   return (
     <div className="flex min-h-dvh flex-col bg-[#f7f9f8] text-[#17211d]">
@@ -252,21 +313,27 @@ export default function App() {
             })}
           </nav>
 
-          {/* Right action buttons matching screenshot: Sync | Backup | Sign out */}
+          {/* Right action buttons: auto-sync indicator (only when online) | Backup | Sign out */}
           <div className="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void store.handleManualSync()}
-              aria-label="Sync"
-              title="Sync"
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#d4ddd8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#22302a] transition-colors hover:bg-[#f2f5f3] whitespace-nowrap shrink-0 sm:px-3"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${isSyncBusy ? 'animate-spin text-[#196144]' : ''}`}
-                aria-hidden="true"
-              />
-              <span className="hidden sm:inline">Sync</span>
-            </button>
+            {store.user && store.syncState.isOnline && (isSyncBusy || store.syncState.syncError) && (
+              <button
+                type="button"
+                onClick={() => void store.handleManualSync()}
+                aria-label={store.syncState.syncError ? 'Retry sync' : 'Syncing'}
+                title={store.syncState.syncError ? 'Retry sync' : 'Automatic sync in progress'}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#d4ddd8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#22302a] transition-colors hover:bg-[#f2f5f3] whitespace-nowrap shrink-0 sm:px-3"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${isSyncBusy ? 'animate-spin text-[#196144]' : 'text-[#b91c1c]'}`}
+                  aria-hidden="true"
+                />
+                <span className="hidden sm:inline">
+                  {store.syncState.syncError ? 'Retry' : 'Syncing'}
+                </span>
+              </button>
+            )}
+
+            <PWAInstallButton compact />
 
             <button
               type="button"
@@ -289,7 +356,7 @@ export default function App() {
                 if (hasUnsyncedChanges) {
                   setConfirmHeaderSignOut(true);
                 } else {
-                  void store.handleSignOut();
+                  void handleFullSignOut();
                 }
               }}
               aria-label="Sign out"
@@ -344,7 +411,7 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setConfirmHeaderSignOut(false);
-                  void store.handleSignOut();
+                  void handleFullSignOut();
                 }}
                 className="cursor-pointer rounded-md bg-[#b45309] px-2.5 py-1 font-semibold text-white hover:bg-[#92400e]"
               >
@@ -360,6 +427,21 @@ export default function App() {
             </div>
           </div>
         )}
+        {store.user &&
+          store.syncState.isOnline &&
+          store.syncState.isSyncing &&
+          store.syncState.initialDownloadComplete === false && (
+            <div
+              role="status"
+              className="no-print flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#c9dfd4] bg-[#f1f7f4] px-4 py-2.5 text-xs text-[#144d36]"
+            >
+              <span>
+                {store.syncState.downloadProgressLabel ||
+                  'Downloading your complete shop history to this device for offline use...'}{' '}
+                Stay online until this finishes.
+              </span>
+            </div>
+          )}
         {(store.reauthRequired || (store.offlineSessionActive && store.syncState.isOnline)) && (
           <div
             role="alert"
@@ -368,7 +450,7 @@ export default function App() {
             <span>
               {store.reauthRequired
                 ? 'Your Google session expired or was revoked. Sign in again to resume syncing—your local records are safe.'
-                : 'Internet is back. Sign in with Google to sync your saved offline changes.'}
+                : 'Internet is back. Sign in with Google to automatically upload your saved offline changes.'}
             </span>
             <button
               type="button"
@@ -413,6 +495,48 @@ export default function App() {
             </div>
           </div>
         )}
+        {store.dataReady &&
+          view !== 'backups' &&
+          backupManager.scheduleState.remindersEnabled &&
+          (backupManager.evaluation.status === 'due' ||
+            backupManager.evaluation.status === 'overdue') && (
+            <div
+              role="status"
+              className={`no-print flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs ${
+                backupManager.evaluation.status === 'overdue'
+                  ? 'border-[#f1c7c2] bg-[#fdf7f6] text-[#991b1b]'
+                  : 'border-[#e7d6b1] bg-[#fffaf0] text-[#5c4311]'
+              }`}
+            >
+              <span>
+                <strong>
+                  {backupManager.evaluation.status === 'overdue'
+                    ? 'Weekly backup is overdue.'
+                    : 'Your weekly shop backup is due.'}
+                </strong>{' '}
+                {backupManager.evaluation.status === 'due'
+                  ? `${formatRemainingDuration(backupManager.evaluation.graceRemainingMs)} left to export manually before automatic backup.`
+                  : 'Save a local JSON copy now to protect your ledger.'}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={backupManager.isBackingUp}
+                  onClick={() => void backupManager.runManualBackup()}
+                  className="cursor-pointer rounded-md bg-[#196144] px-2.5 py-1 font-semibold text-white hover:bg-[#144d36] disabled:opacity-60"
+                >
+                  {backupManager.isBackingUp ? 'Backing up...' : 'Backup Now'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectTab('backups')}
+                  className="cursor-pointer rounded-md border border-[#d4ddd8] bg-white px-2.5 py-1 font-medium text-[#22302a] hover:bg-[#f2f5f3]"
+                >
+                  Backup settings
+                </button>
+              </div>
+            </div>
+          )}
         {/* KPI Cards: 3 on list views; 2 inside customer account; 1 inside supplier account */}
         {(() => {
           const viewingCustomerDetail = Boolean(selectedParty?.partyType === 'customer' && activePartyRecord);
@@ -552,6 +676,8 @@ export default function App() {
             onSelectParty={(id) => setSelectedParty({ partyType: 'customer', partyId: id })}
             onSelectTransactionParty={(pType, pId) => handleSelectParty(pType, pId)}
             onMergeCloudRecords={store.mergeCloudRecords}
+            cloudTotalCount={store.syncState.cloudCustomerCount ?? null}
+            pendingCount={store.syncState.pendingLocalCount}
           />
         ) : view === 'suppliers' ? (
           <PartyListView
@@ -569,6 +695,8 @@ export default function App() {
             onSelectParty={(id) => setSelectedParty({ partyType: 'supplier', partyId: id })}
             onSelectTransactionParty={(pType, pId) => handleSelectParty(pType, pId)}
             onMergeCloudRecords={store.mergeCloudRecords}
+            cloudTotalCount={store.syncState.cloudSupplierCount ?? null}
+            pendingCount={store.syncState.pendingLocalCount}
           />
         ) : view === 'trash' ? (
           <TrashBoxView
@@ -598,18 +726,40 @@ export default function App() {
             onForceFullResync={() => void store.forceFullResync()}
             lastSyncMode={store.lastSyncMode}
             onSignInGoogle={() => void store.handleSignInGoogle()}
-            onSignOut={() => void store.handleSignOut()}
+            onSignOut={() => void handleFullSignOut()}
             pinEnabled={Boolean(store.offlineProfile?.pinEnabled)}
             canManagePin={Boolean(store.user && store.syncState.isOnline)}
-            isLocalPasswordOffline={store.isLocalPasswordOffline}
-            onChangeOfflinePassword={store.changeOfflinePassword}
             onEnableOrChangePin={store.enableOrChangePin}
             onDisablePin={store.disablePin}
+            hasAdminPassword={adminLock.hasPasswordSet}
+            canManageAdminPassword={canManageAdminPassword}
+            adminRecoveredViaGoogle={adminLock.recoveredViaGoogle}
+            onChangeAdminPassword={(params) =>
+              adminLock.changeAdminPassword({
+                ...params,
+                isOnlineVerifiedOwner: canManageAdminPassword,
+              })
+            }
             onExportFullBackup={handleExportFullBackup}
             onImportFile={handleImportFile}
             onResolveConflict={store.resolveConflict}
             onLoadDemoData={() => void store.loadDemoData()}
             onOpenTrash={() => handleSelectTab('trash')}
+            backupSchedule={backupManager.scheduleState}
+            backupEvaluation={backupManager.evaluation}
+            folderPermission={backupManager.folderPermission}
+            folderApiSupported={backupManager.folderApiSupported}
+            notificationPermission={backupManager.notificationPermission}
+            isBackingUp={backupManager.isBackingUp}
+            lastBackupAlert={backupManager.lastBackupAlert}
+            onBackupNow={() => void backupManager.runManualBackup()}
+            onSelectBackupFolder={() => void backupManager.selectBackupFolder()}
+            onRegrantFolderPermission={() => void backupManager.regrantFolderPermission()}
+            onClearBackupFolder={() => void backupManager.clearBackupFolder()}
+            onSetRemindersEnabled={(enabled) => void backupManager.setRemindersEnabled(enabled)}
+            onToggleBrowserNotifications={(enabled) =>
+              void backupManager.toggleBrowserNotifications(enabled)
+            }
           />
         )}
       </main>
@@ -673,6 +823,16 @@ export default function App() {
           </button>
         </div>
       )}
-    </div>
+      </div>
+        );
+      })()}
+      <PWAUpdateBanner
+        isModalOpen={partyModal.open || entryModal.open}
+        isBackingUp={backupManager.isBackingUp}
+        isSyncing={store.syncState.isSyncing}
+        hasPendingWrites={store.syncState.hasPendingWrites}
+        pendingLocalCount={store.syncState.pendingLocalCount}
+      />
+    </>
   );
 }

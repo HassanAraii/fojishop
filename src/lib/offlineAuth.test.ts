@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  AUTHORIZED_OWNER_EMAIL,
+  canUnlockOfflineWithPin,
   canUseOfflineSession,
   classifyAuthError,
   computeNextLockoutDurationMs,
   createOrUpdateOnlineOfflineProfile,
   createPinVerifier,
   formatLockoutRemaining,
+  isAuthorizedOwnerEmail,
   isRecordOwnedBy,
   isValidPinFormat,
   PIN_PBKDF2_ITERATIONS,
@@ -17,7 +20,7 @@ import {
 function makeProfile(overrides: Partial<AuthorizedOfflineProfile> = {}): AuthorizedOfflineProfile {
   return {
     uid: 'uid_owner_1',
-    email: 'owner@example.com',
+    email: AUTHORIZED_OWNER_EMAIL,
     displayName: 'Shop Owner',
     emailVerified: true,
     lastOnlineAuthAt: '2026-12-26T00:00:00.000Z',
@@ -120,6 +123,51 @@ test('canUseOfflineSession only allows verified non-logged-out accounts', () => 
   assert.equal(canUseOfflineSession(makeProfile({ loggedOutAt: '2026-12-26T01:00:00.000Z' })), false);
   assert.equal(canUseOfflineSession(makeProfile({ emailVerified: false })), false);
   assert.equal(canUseOfflineSession(makeProfile({ uid: '' })), false);
+});
+
+test('canUnlockOfflineWithPin allows signed-out verified account only when valid PIN is set', async () => {
+  const verifier = await createPinVerifier('1234', 10000);
+  const signedOutWithPin = makeProfile({
+    loggedOutAt: '2026-12-26T01:00:00.000Z',
+    pinEnabled: true,
+    pinSaltBase64: verifier.saltBase64,
+    pinHashBase64: verifier.hashBase64,
+    pinIterations: verifier.iterations,
+  });
+
+  assert.equal(canUseOfflineSession(signedOutWithPin), false);
+  assert.equal(canUnlockOfflineWithPin(signedOutWithPin), true);
+
+  // Must remain false without valid PIN, salt/hash, verified email, or uid
+  assert.equal(canUnlockOfflineWithPin(null), false);
+  assert.equal(canUnlockOfflineWithPin(undefined), false);
+  assert.equal(canUnlockOfflineWithPin(makeProfile({ pinEnabled: false })), false);
+  assert.equal(canUnlockOfflineWithPin(makeProfile({ pinEnabled: true, pinHashBase64: null })), false);
+  assert.equal(canUnlockOfflineWithPin(makeProfile({ pinEnabled: true, pinSaltBase64: null })), false);
+  assert.equal(
+    canUnlockOfflineWithPin({ ...signedOutWithPin, emailVerified: false }),
+    false
+  );
+  assert.equal(
+    canUnlockOfflineWithPin({ ...signedOutWithPin, uid: '' }),
+    false
+  );
+  // Any other email must be blocked even with valid PIN & verified email
+  assert.equal(
+    canUnlockOfflineWithPin({ ...signedOutWithPin, email: 'other@gmail.com' }),
+    false
+  );
+});
+
+test('single-owner restriction allows only verified rawahroohe43@gmail.com (case-insensitive)', () => {
+  assert.equal(isAuthorizedOwnerEmail('rawahroohe43@gmail.com'), true);
+  assert.equal(isAuthorizedOwnerEmail('  RawahRoohe43@Gmail.COM  '), true);
+  assert.equal(isAuthorizedOwnerEmail('hassanhanif227@gmail.com'), false);
+  assert.equal(isAuthorizedOwnerEmail('attacker@gmail.com'), false);
+  assert.equal(isAuthorizedOwnerEmail(''), false);
+  assert.equal(isAuthorizedOwnerEmail(null), false);
+  assert.equal(canUseOfflineSession(makeProfile({ email: 'other@gmail.com' })), false);
+  assert.equal(canUseOfflineSession(makeProfile({ email: 'rawahroohe43@gmail.com' })), true);
 });
 
 test('isRecordOwnedBy enforces strict per-account isolation', () => {
